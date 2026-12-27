@@ -33,6 +33,7 @@ from .renderer import (
     _scene_surfaces,
     _speaker_impulse_response,
     _speaker_source_sound,
+    _speed_of_sound,
     _split_bands,
     _band_masks,
     _viewport_listener_transform,
@@ -204,9 +205,9 @@ def _preview_peak_estimate(source_bands, impulses):
 def _compute_convolution_impulses(job):
     """Compute impulse responses for one snapshot job.
 
-    Image-source and WAVE physics operate on snapshots and pure NumPy and may
-    run on the audio worker.  Cycles renders Blender data and must run on
-    Blender's main thread.
+    Image-source, RAYTRACE, and WAVE physics operate on snapshots and pure
+    NumPy/BVH data and may run on the audio worker.  Cycles renders Blender
+    data and must run on Blender's main thread.
     """
     settings = job["settings"]
     obj = job["obj"]
@@ -285,6 +286,15 @@ def _compute_convolution_impulses(job):
         noise_factory=job.get("noise_factory"),
         tail_cache=job.get("tail_cache"),
         noise_id=job.get("noise_id"),
+        raytrace_cache=job.get("raytrace_cache"),
+        raytrace_rays=(
+            getattr(settings, "realtime_raytrace_rays", 64)
+            if backend == "RAYTRACE" else None
+        ),
+        raytrace_bounces=(
+            getattr(settings, "realtime_raytrace_bounces", 3)
+            if backend == "RAYTRACE" else None
+        ),
     )
 
 
@@ -410,6 +420,7 @@ def _prepare_convolution_sound(
     tail_cache=None,
     noise_id=None,
     cycles_session=None,
+    raytrace_cache=None,
 ):
     """Build one audible graph from an immutable snapshot.
 
@@ -440,6 +451,7 @@ def _prepare_convolution_sound(
         "tail_cache": tail_cache,
         "noise_id": noise_id,
         "cycles_session": cycles_session,
+        "raytrace_cache": raytrace_cache,
     }
     impulses = _compute_convolution_impulses(job)
     return _assemble_convolution_sound(job, impulses)
@@ -538,6 +550,7 @@ class RealtimePreview:
         self._tail_cache = {}
         self._normalization_peaks = {}
         self._cycles_session = None
+        self._raytrace_cache = None
         self._convolution_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="Blend Acoustics"
         )
@@ -1001,7 +1014,7 @@ class RealtimePreview:
         snapshot_settings = self._snapshot_settings()
         backend = getattr(settings, "acoustic_backend", "IMAGE_SOURCE")
         length = self._impulse_length()
-        speed = float(getattr(settings, "sound_speed", 343.0))
+        speed = _speed_of_sound(snapshot_settings)
         use_gpu_noise = bool(getattr(snapshot_settings, "realtime_gpu", True))
         noise_factory = gpu_tail_noise if use_gpu_noise else None
         noise_id = "gpu" if use_gpu_noise else "numpy"
@@ -1010,6 +1023,7 @@ class RealtimePreview:
             cycles_session = self._get_cycles_session()
         elif self._cycles_session is not None:
             self._close_cycles_session()
+        raytrace_cache = self._get_raytrace_cache() if backend == "RAYTRACE" else None
         jobs = []
         for obj, _ in _live_voices(self.voices):
             if not obj.blend_acoustics_emitter.enabled:
@@ -1035,6 +1049,8 @@ class RealtimePreview:
                         surfaces=self.surfaces,
                         bounds=self.bounds,
                         sample_rate=self.rate,
+                        raytrace_cache=raytrace_cache,
+                        seed=self._speaker_seeds.get(pointer, 17),
                     )
                     self._normalization_peaks[cache_key] = normalization_peak
             jobs.append(
@@ -1062,6 +1078,7 @@ class RealtimePreview:
                     # image-source worker jobs must never receive it.
                     "render_scene": self.scene if backend == "CYCLES" else None,
                     "cycles_session": cycles_session,
+                    "raytrace_cache": raytrace_cache,
                 }
             )
         if jobs and getattr(snapshot_settings, "normalize", False):
@@ -1122,12 +1139,21 @@ class RealtimePreview:
             "realtime_cycles_samples",
             "wave_max_cells",
             "wave_max_seconds",
+            "raytrace_rays",
+            "realtime_raytrace_rays",
+            "raytrace_bounces",
+            "realtime_raytrace_bounces",
+            "raytrace_bin_ms",
             "air_absorption",
             "air_absorption_strength",
             "diffuse_reverb",
             "max_reflections",
             "max_transmission_bounces",
             "max_reflection_paths",
+            "max_surfaces",
+            "duration",
+            "sound_speed",
+            "temperature_c",
             "channel_layout",
             "normalize",
             "realtime_gpu",
@@ -1143,6 +1169,13 @@ class RealtimePreview:
 
             self._cycles_session = CyclesPreviewSession()
         return self._cycles_session
+
+    def _get_raytrace_cache(self):
+        if self._raytrace_cache is None:
+            from .raytrace import RayTraceCache
+
+            self._raytrace_cache = RayTraceCache()
+        return self._raytrace_cache
 
     def _close_cycles_session(self):
         session = self._cycles_session
@@ -1253,7 +1286,7 @@ class RealtimePreview:
         )
         self._rebuild_reflections(listener_frame)
         self._rebuild_reverb(listener_frame[0])
-        if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "WAVE":
+        if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") in {"WAVE", "RAYTRACE"}:
             self._queue_convolution(listener_frame)
         else:
             self._refresh_convolution(listener_frame)
@@ -1267,6 +1300,11 @@ class RealtimePreview:
             getattr(settings, "realtime_cycles_samples", 1),
             getattr(settings, "wave_max_cells", 65536),
             round(float(getattr(settings, "wave_max_seconds", 12.0)), 6),
+            getattr(settings, "raytrace_rays", 256),
+            getattr(settings, "realtime_raytrace_rays", 64),
+            getattr(settings, "raytrace_bounces", 4),
+            getattr(settings, "realtime_raytrace_bounces", 3),
+            round(float(getattr(settings, "raytrace_bin_ms", 5.0)), 6),
             settings.diffuse_reverb,
             round(settings.duration, 6),
             getattr(settings, "realtime_gpu", True),
@@ -1432,7 +1470,7 @@ class RealtimePreview:
 
         self._rebuild_reflections(listener_frame)
         self._rebuild_reverb(listener_frame[0])
-        if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "WAVE":
+        if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") in {"WAVE", "RAYTRACE"}:
             self._queue_convolution(listener_frame)
         else:
             self._refresh_convolution(listener_frame)
@@ -1445,15 +1483,32 @@ class RealtimePreview:
     def _update_clock_volumes(self, listener_frame):
         settings = self.scene.blend_acoustics
         listener_position = listener_frame[0]
+        backend = getattr(settings, "acoustic_backend", "IMAGE_SOURCE")
+        direct_raytrace_bvh = None
+        if backend == "RAYTRACE":
+            from .raytrace import direct_band_amplitudes
+
+            direct_raytrace_bvh = self._get_raytrace_cache().get_world(
+                self.surfaces
+            )
         for obj, handle in _live_voices(self.voices):
             if not _handle_is_playing(handle):
                 continue
             if not obj.blend_acoustics_emitter.enabled:
                 handle.volume = 0.0
                 continue
-            amplitudes = _direct_band_amplitudes(
-                obj, listener_position, self.surfaces, settings
-            )
+            if backend == "RAYTRACE":
+                amplitudes = direct_band_amplitudes(
+                    obj,
+                    listener_position,
+                    self.surfaces,
+                    settings,
+                    bvh=direct_raytrace_bvh,
+                )
+            else:
+                amplitudes = _direct_band_amplitudes(
+                    obj, listener_position, self.surfaces, settings
+                )
             handle.location = tuple(obj.matrix_world.translation)
             handle.orientation = tuple(obj.matrix_world.to_quaternion())
             handle.volume = max(0.0, min(1.0, float(np.max(amplitudes))))
@@ -1554,7 +1609,7 @@ class RealtimePreview:
                 self._rebuild_reverb(listener_position)
 
         if physics_changed:
-            if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "WAVE":
+            if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") in {"WAVE", "RAYTRACE"}:
                 # FDTD is expensive on large scenes.  Keep the current graph
                 # audible and coalesce the newest listener frame on the worker;
                 # stale generations are discarded when the result is polled.
@@ -1593,6 +1648,7 @@ class RealtimePreview:
         self._speaker_seeds.clear()
         self._loop_value = None
         self._reverb_enclosure_signature_value = None
+        self._raytrace_cache = None
         self._close_cycles_session()
 
 

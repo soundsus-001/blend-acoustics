@@ -196,10 +196,11 @@ def _update_listener_object(self, context):
 class BlendAcousticsSceneProperties(PropertyGroup):
     acoustic_backend: EnumProperty(
         name="Acoustic renderer",
-        description="Cycles uses a plugin-local acoustic render pass; image source is a fast fallback; WAVE is experimental and resolution-limited",
+        description="Cycles uses a plugin-local pass; image source is fast; RAYTRACE uses BVH rays and echograms; WAVE is experimental and resolution-limited",
         items=[
             ("CYCLES", "Cycles (plugin)", "Use Cycles ray tracing through a plugin-owned acoustic pass"),
             ("IMAGE_SOURCE", "Image source", "Use the add-on's fast image-source renderer"),
+            ("RAYTRACE", "Ray trace (BVH)", "Use independent BVH ray tracing with occlusion, transmission, and echogram reverb"),
             ("WAVE", "Wave field (experimental)", "Use a resolution-limited 3D FDTD wave-field solver; coarse grids are not full-bandwidth"),
         ],
         default="CYCLES",
@@ -254,6 +255,42 @@ class BlendAcousticsSceneProperties(PropertyGroup):
         min=0.05,
         max=12.0,
         default=12.0,
+        subtype="TIME",
+    )
+    raytrace_rays: IntProperty(
+        name="Ray trace rays",
+        description="Number of stochastic BVH source rays used for offline echogram reverb",
+        min=16,
+        max=4096,
+        default=256,
+    )
+    realtime_raytrace_rays: IntProperty(
+        name="Real-time ray trace rays",
+        description="Reduced BVH source-ray count used by real-time echogram preview",
+        min=16,
+        max=1024,
+        default=64,
+    )
+    raytrace_bounces: IntProperty(
+        name="Ray trace bounces",
+        description="Maximum stochastic BVH ray bounces for echogram generation",
+        min=0,
+        max=32,
+        default=4,
+    )
+    realtime_raytrace_bounces: IntProperty(
+        name="Real-time ray trace bounces",
+        description="Maximum stochastic BVH ray bounces for real-time echogram preview",
+        min=0,
+        max=16,
+        default=3,
+    )
+    raytrace_bin_ms: FloatProperty(
+        name="Echogram bin width (ms)",
+        description="Time resolution of the ray-traced reverberation echogram",
+        min=0.5,
+        max=100.0,
+        default=5.0,
         subtype="TIME",
     )
     sample_rate: EnumProperty(

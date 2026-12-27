@@ -32,6 +32,21 @@ _DEFAULT_ABSORPTION = np.array([0.10, 0.10, 0.10], dtype=np.float64)
 _AIR_ABSORPTION_DB_PER_M = np.array([0.001, 0.003, 0.010], dtype=np.float64)
 
 
+def _speed_of_sound(settings):
+    """Return the shared propagation speed for offline and preview physics.
+
+    The explicit ``sound_speed`` property wins when present.  Older snapshots
+    or scripts may only set a temperature, so both paths use the same dry-air
+    fallback instead of diverging silently.
+    """
+    if hasattr(settings, "sound_speed") and settings.sound_speed is not None:
+        value = float(settings.sound_speed)
+    else:
+        temperature = float(getattr(settings, "temperature_c", 20.0))
+        value = 331.3 + 0.606 * temperature
+    return max(value, 1.0e-6)
+
+
 def _air_factor(settings, distance, band):
     if not settings.air_absorption:
         return 1.0
@@ -495,7 +510,7 @@ def _reflection_sequences(surface_count, max_depth, max_paths, seed=17):
     return _reflection_sequences_python(surface_count, max_depth, max_paths, seed)
 
 
-def _evaluate_image_path(source, receiver, sequence, surfaces):
+def _evaluate_image_path(source, receiver, sequence, surfaces, allow_transmission=False):
     """Validate one image-source path and return its length and band reflections."""
     depth = len(sequence)
     if depth == 0:
@@ -520,9 +535,9 @@ def _evaluate_image_path(source, receiver, sequence, surfaces):
     for index in range(depth):
         start = source if index == 0 else points[index - 1]
         ignore = set(sequence[: index + 1])
-        if _segment_blocked(start, points[index], surfaces, ignore=ignore):
+        if not allow_transmission and _segment_blocked(start, points[index], surfaces, ignore=ignore):
             return None
-    if _segment_blocked(points[-1], receiver, surfaces, ignore=set(sequence)):
+    if not allow_transmission and _segment_blocked(points[-1], receiver, surfaces, ignore=set(sequence)):
         return None
 
     # Apply the frequency-dependent energy coefficients and diffuse scattering.
@@ -1439,7 +1454,14 @@ def _direct_band_amplitudes(obj, listener_position, surfaces, settings):
 
 
 def _normalization_reference_peak(
-    source_samples, obj, settings, surfaces=None, bounds=None, sample_rate=None
+    source_samples,
+    obj,
+    settings,
+    surfaces=None,
+    bounds=None,
+    sample_rate=None,
+    raytrace_cache=None,
+    seed=17,
 ):
     """Return a listener-independent peak for output normalization.
 
@@ -1451,9 +1473,10 @@ def _normalization_reference_peak(
     attenuation remains audible in both WAV rendering and preview.
 
     In an enclosed room the diffuse field is part of the source's fixed room
-    response too.  Include its RMS-based headroom estimate so a live room with
-    low absorption does not clip after normalization, while remaining
-    independent of where the listener is standing.
+    response too.  Image-source/Cycles/WAVE include the Sabine tail estimate;
+    RAYTRACE instead estimates the headroom from its own echogram so a room
+    without diffuse returns does not apply a tail normalization it never
+    renders.  Both stay independent of where the listener is standing.
     """
     samples = np.asarray(source_samples, dtype=np.float64).reshape(-1)
     if samples.size == 0:
@@ -1473,6 +1496,47 @@ def _normalization_reference_peak(
     # but must not make normalization change when the listener moves.
     amplitudes = _direct_band_amplitudes(obj, reference_position, (), settings)
     reference_peak = source_peak * float(np.max(amplitudes))
+
+    if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "RAYTRACE":
+        if (
+            getattr(settings, "diffuse_reverb", False)
+            and surfaces
+            and bounds is not None
+        ):
+            from .raytrace import reference_echogram_band_energies
+
+            rate = sample_rate
+            if rate is None:
+                try:
+                    rate = int(settings.sample_rate)
+                except (AttributeError, TypeError, ValueError):
+                    rate = 48000
+            energies = reference_echogram_band_energies(
+                obj,
+                surfaces,
+                bounds,
+                settings,
+                int(rate),
+                _speed_of_sound(settings),
+                seed=seed,
+                cache=raytrace_cache,
+            )
+            if energies is not None:
+                source_masks = _band_masks(len(samples), int(rate))
+                source_bands = _split_bands(samples, source_masks)
+                variance = 0.0
+                for band in range(3):
+                    source_rms = float(
+                        np.sqrt(np.mean(source_bands[band] ** 2))
+                    )
+                    variance += source_rms * source_rms * max(
+                        0.0, float(energies[band])
+                    )
+                # The echogram tail is noise-like; ~4x RMS is a conservative
+                # peak estimate for headroom while staying listener independent.
+                tail_peak = 4.0 * math.sqrt(max(0.0, variance))
+                reference_peak = max(reference_peak, tail_peak)
+        return reference_peak
 
     enclosure_factor = _enclosure_factor(
         source_position, reference_position, surfaces, bounds
@@ -1568,6 +1632,10 @@ def _speaker_impulse_response(
     noise_factory=None,
     tail_cache=None,
     noise_id=None,
+    raytrace_cache=None,
+    raytrace_rays=None,
+    raytrace_bounces=None,
+    force_image_source=False,
 ):
     """Build the same multichannel impulse response for WAV and preview rendering.
 
@@ -1575,12 +1643,36 @@ def _speaker_impulse_response(
     band. Keeping this calculation in one place prevents the preview's OpenAL
     voices from drifting away from the offline renderer's acoustics.
     """
+    channels = audio_channel_count(settings) if channels is None else int(channels)
+    if not force_image_source and getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "RAYTRACE":
+        from .raytrace import raytrace_impulse_response
+
+        return raytrace_impulse_response(
+            obj,
+            listener_position,
+            listener_forward,
+            listener_right,
+            listener_up,
+            surfaces,
+            bounds,
+            settings,
+            sample_rate,
+            output_length,
+            speed_of_sound,
+            seed,
+            channels=channels,
+            cache=raytrace_cache,
+            ray_count=raytrace_rays,
+            bounces=raytrace_bounces,
+            noise_factory=noise_factory,
+            tail_cache=tail_cache,
+            noise_id=noise_id,
+        )
     source_position = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
     gain, _ = _speaker_gain_and_distance_floor(obj.blend_acoustics_emitter)
     enclosure_factor = _enclosure_factor(source_position, listener_position, surfaces, bounds)
     reverb_allowed = settings.diffuse_reverb and enclosure_factor > 0.0
     length = int(output_length)
-    channels = audio_channel_count(settings) if channels is None else int(channels)
     impulses = [np.zeros((length, channels), dtype=np.float64) for _ in range(3)]
 
     sequences = _reflection_sequences(
@@ -1702,6 +1794,10 @@ def _render_speaker(
     output_length,
     speed_of_sound,
     seed,
+    raytrace_cache=None,
+    raytrace_rays=None,
+    raytrace_bounces=None,
+    force_image_source=False,
 ):
     impulses = _speaker_impulse_response(
         obj,
@@ -1716,6 +1812,10 @@ def _render_speaker(
         output_length,
         speed_of_sound,
         seed,
+        raytrace_cache=raytrace_cache,
+        raytrace_rays=raytrace_rays,
+        raytrace_bounces=raytrace_bounces,
+        force_image_source=force_image_source,
     )
     channels = audio_channel_count(settings)
     output = np.zeros((output_length, channels), dtype=np.float64)
@@ -1743,9 +1843,8 @@ def render_scene(scene):
     settings = scene.blend_acoustics
     sample_rate = int(settings.sample_rate)
     output_length = max(16, int(round(settings.duration * sample_rate)))
-    speed_of_sound = float(
-        getattr(settings, "sound_speed", 331.3 + 0.606 * settings.temperature_c)
-    )
+    speed_of_sound = _speed_of_sound(settings)
+    backend = getattr(settings, "acoustic_backend", "IMAGE_SOURCE")
 
     surfaces, bounds = _scene_surfaces(scene, settings.max_surfaces)
     listener_position, listener_forward, listener_right, listener_up = _listener_frame(scene)
@@ -1761,15 +1860,21 @@ def render_scene(scene):
     output = np.zeros((output_length, channels), dtype=np.float64)
     normalization_peak = 0.0
     warnings = []
+    raytrace_cache = None
     for index, obj in enumerate(speakers):
         props = obj.blend_acoustics_emitter
         source, warning = _load_source(_speaker_source_sound(obj), sample_rate)
         if warning:
             warnings.append(warning)
-        source = source[:output_length]
         if len(source) == 0:
             source = _generated_signal(sample_rate)
         if settings.normalize:
+            if backend == "RAYTRACE" and raytrace_cache is None:
+                from .raytrace import RayTraceCache
+
+                raytrace_cache = RayTraceCache()
+            # Normalize from the full decoded source, matching preview's
+            # reference calculation even when the output duration is shorter.
             normalization_peak += _normalization_reference_peak(
                 source,
                 obj,
@@ -1777,11 +1882,60 @@ def render_scene(scene):
                 surfaces=surfaces,
                 bounds=bounds,
                 sample_rate=sample_rate,
+                raytrace_cache=raytrace_cache,
+                seed=17 + index * 101,
             )
+        # Split the full source into bands before trimming, matching preview
+        # band filtering for renders shorter than the source. Causal
+        # convolution only needs the first output_length band samples.
         source_masks = _band_masks(len(source), sample_rate)
-        source_bands = _split_bands(source, source_masks)
-        backend = getattr(settings, "acoustic_backend", "IMAGE_SOURCE")
-        if backend == "WAVE":
+        source_bands = [
+            band[:output_length]
+            for band in _split_bands(source, source_masks)
+        ]
+        if backend == "RAYTRACE":
+            if raytrace_cache is None:
+                from .raytrace import RayTraceCache
+
+                raytrace_cache = RayTraceCache()
+            try:
+                output += _render_speaker(
+                    obj,
+                    listener_position,
+                    listener_forward,
+                    listener_right,
+                    listener_up,
+                    surfaces,
+                    bounds,
+                    settings,
+                    source_bands,
+                    sample_rate,
+                    output_length,
+                    speed_of_sound,
+                    seed=17 + index * 101,
+                    raytrace_cache=raytrace_cache,
+                    raytrace_rays=getattr(settings, "raytrace_rays", 256),
+                    raytrace_bounces=getattr(settings, "raytrace_bounces", 4),
+                )
+            except Exception as exc:
+                warnings.append(f"Ray-trace acoustic render failed: {exc}; using image source")
+                output += _render_speaker(
+                    obj,
+                    listener_position,
+                    listener_forward,
+                    listener_right,
+                    listener_up,
+                    surfaces,
+                    bounds,
+                    settings,
+                    source_bands,
+                    sample_rate,
+                    output_length,
+                    speed_of_sound,
+                    seed=17 + index * 101,
+                    force_image_source=True,
+                )
+        elif backend == "WAVE":
             from .wave import render_wave_speaker
 
             try:

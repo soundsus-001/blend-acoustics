@@ -76,6 +76,13 @@ class BLENDACOUSTICS_PT_scene(bpy.types.Panel):
             layout.prop(settings, "cycles_resolution")
             layout.prop(settings, "realtime_cycles_resolution")
             layout.prop(settings, "realtime_cycles_samples")
+        elif settings.acoustic_backend == "RAYTRACE":
+            layout.prop(settings, "raytrace_rays")
+            layout.prop(settings, "realtime_raytrace_rays")
+            layout.prop(settings, "raytrace_bounces")
+            layout.prop(settings, "realtime_raytrace_bounces")
+            layout.prop(settings, "raytrace_bin_ms")
+            layout.label(text="BVH rays with occlusion, transmission, and echogram reverb")
         elif settings.acoustic_backend == "WAVE":
             layout.prop(settings, "wave_max_cells")
             layout.prop(settings, "wave_max_seconds")
@@ -205,6 +212,13 @@ class BLENDACOUSTICS_PT_view(bpy.types.Panel):
             layout.prop(settings, "cycles_resolution")
             layout.prop(settings, "realtime_cycles_resolution")
             layout.prop(settings, "realtime_cycles_samples")
+        elif settings.acoustic_backend == "RAYTRACE":
+            layout.prop(settings, "raytrace_rays")
+            layout.prop(settings, "realtime_raytrace_rays")
+            layout.prop(settings, "raytrace_bounces")
+            layout.prop(settings, "realtime_raytrace_bounces")
+            layout.prop(settings, "raytrace_bin_ms")
+            layout.label(text="BVH rays with occlusion, transmission, and echogram reverb")
         elif settings.acoustic_backend == "WAVE":
             layout.prop(settings, "wave_max_cells")
             layout.prop(settings, "wave_max_seconds")

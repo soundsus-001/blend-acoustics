@@ -1,0 +1,683 @@
+"""Focused regressions for the independent BVH RAYTRACE backend."""
+
+import math
+import os
+import sys
+import time
+import wave as wavfile
+from types import SimpleNamespace
+
+import bpy
+import numpy as np
+from mathutils import Matrix
+
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+
+import blend_acoustics
+from blend_acoustics import raytrace, renderer, realtime
+
+
+def _quad(vertices, absorption=(0.1, 0.1, 0.1), scattering=0.1, transmission=0.0):
+    """Make two acoustic triangles for a quad, in world coordinates."""
+    a, b, c, d = (np.asarray(vertex, dtype=np.float64) for vertex in vertices)
+    result = []
+    for points in ((a, b, c), (a, c, d)):
+        cross = np.cross(points[1] - points[0], points[2] - points[0])
+        result.append(
+            renderer.Surface(
+                np.asarray(points),
+                cross / np.linalg.norm(cross),
+                0.5 * np.linalg.norm(cross),
+                np.asarray(absorption, dtype=np.float64),
+                scattering,
+                transmission,
+            )
+        )
+    return result
+
+
+def _settings(**overrides):
+    values = dict(
+        acoustic_backend="RAYTRACE",
+        air_absorption=False,
+        air_absorption_strength=1.0,
+        diffuse_reverb=False,
+        max_reflections=0,
+        max_transmission_bounces=4,
+        max_reflection_paths=512,
+        raytrace_bin_ms=5.0,
+        raytrace_rays=32,
+        realtime_raytrace_rays=32,
+        raytrace_bounces=3,
+        realtime_raytrace_bounces=3,
+        channel_layout="STEREO",
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _speaker(position=(0.0, 0.0, 0.0)):
+    """A worker-safe emitter snapshot; no live Blender RNA is needed here."""
+    return SimpleNamespace(
+        matrix_world=Matrix.Translation(position),
+        blend_acoustics_emitter=SimpleNamespace(
+            mode="POINT",
+            power_db=80.0,
+            beam_angle=math.radians(45.0),
+            blend=0.25,
+            area_shape="RECTANGLE",
+            area_size=1.0,
+            area_size_y=1.0,
+            divergence=math.radians(3.0),
+        ),
+    )
+
+
+def _frame(position):
+    return (
+        np.asarray(position, dtype=np.float64),
+        np.array([0.0, 0.0, -1.0]),
+        np.array([1.0, 0.0, 0.0]),
+        np.array([0.0, 1.0, 0.0]),
+    )
+
+
+def _render_impulses(obj, listener, surfaces, bounds, settings, speed=343.0, **kwargs):
+    frame = _frame(listener)
+    return raytrace.raytrace_impulse_response(
+        obj,
+        frame[0],
+        frame[1],
+        frame[2],
+        frame[3],
+        surfaces,
+        bounds,
+        settings,
+        48000,
+        kwargs.pop("length", 9600),
+        speed,
+        17,
+        **kwargs,
+    )
+
+
+def _trace_fixed_directions(obj, surfaces, directions, bounces, seed=17, max_distance=100.0):
+    """Trace deterministic source rays by replacing the direction sampler."""
+    original = raytrace._sample_directions
+    fixed = [np.asarray(direction, dtype=np.float64) for direction in directions]
+    raytrace._sample_directions = lambda *_args, **_kwargs: [
+        direction.copy() for direction in fixed
+    ]
+    try:
+        bvh = raytrace.RayTraceBVH(surfaces)
+        return raytrace._trace_source_rays(
+            bvh, obj, len(fixed), bounces, max_distance, seed
+        )
+    finally:
+        raytrace._sample_directions = original
+
+
+def _check_bvh_and_transmission():
+    walls = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        transmission=0.0,
+    )
+    walls += _quad(
+        [(2, -2, -2), (2, 2, -2), (2, 2, 2), (2, -2, 2)],
+        transmission=0.25,
+    )
+    bvh = raytrace.RayTraceBVH(walls)
+    hit = bvh.ray_cast((-1, 0, 0), (1, 0, 0), max_distance=5.0)
+    assert hit is not None and abs(hit.distance - 1.0) < 1.0e-8
+    later = bvh.ray_cast((-1, 0, 0), (1, 0, 0), max_distance=5.0, ignore=(0, 1))
+    assert later is not None and abs(later.distance - 3.0) < 1.0e-8
+
+    # Compare BVH traversal with a brute-force triangle scan on arbitrary rays.
+    rng = np.random.default_rng(41)
+    for _ in range(100):
+        origin = rng.uniform(-3.0, 3.0, 3)
+        direction = rng.normal(size=3)
+        direction /= np.linalg.norm(direction)
+        expected = [
+            raytrace._triangle_distance(origin, direction, surface)
+            for surface in walls
+        ]
+        expected = [value for value in expected if value is not None and value <= 5.0]
+        actual = bvh.ray_cast(origin, direction, max_distance=5.0)
+        if not expected:
+            assert actual is None
+        else:
+            assert actual is not None
+            assert abs(actual.distance - min(expected)) < 1.0e-7
+
+    opaque = bvh.segment_transmission((-1, 0, 0), (3, 0, 0))
+    assert opaque[0] == 0.0
+    transmissive = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        transmission=0.25,
+    ) + _quad(
+        [(2, -2, -2), (2, 2, -2), (2, 2, 2), (2, -2, 2)],
+        transmission=0.25,
+    )
+    amplitude, hits = raytrace.RayTraceBVH(transmissive).segment_transmission(
+        (-1, 0, 0), (3, 0, 0)
+    )
+    assert len(hits) == 2 and abs(amplitude - 0.25) < 1.0e-8
+
+    obj = _speaker((-1.0, 0.0, 0.0))
+    settings = _settings()
+    listener = np.array([1.0, 0.0, 0.0])
+    unobstructed = raytrace.direct_band_amplitudes(obj, listener, [], settings)
+    blocked = raytrace.direct_band_amplitudes(obj, listener, walls[:2], settings)
+    partial = raytrace.direct_band_amplitudes(
+        obj, listener, transmissive[:2], settings
+    )
+    clear = raytrace.direct_band_amplitudes(
+        obj, listener, _quad(
+            [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+            transmission=1.0,
+        ), settings
+    )
+    assert np.all(blocked == 0.0)
+    assert np.allclose(partial, 0.5 * unobstructed)
+    assert np.allclose(clear, unobstructed)
+
+
+def _check_material_and_air():
+    # A single reflected image path exercises frequency-dependent wall energy.
+    surface = _quad(
+        [(-5, -5, 0), (5, -5, 0), (5, 5, 0), (-5, 5, 0)],
+        absorption=(0.1, 0.2, 0.3),
+        scattering=0.2,
+        transmission=0.1,
+    )[0]
+    path = renderer._evaluate_image_path(
+        np.array([-1.0, -1.0, 1.0]),
+        np.array([1.0, -1.0, 1.0]),
+        [0],
+        [surface],
+        allow_transmission=True,
+    )
+    assert path is not None
+    expected = np.sqrt(np.clip(1.0 - surface.absorption - surface.transmission, 0.0, 1.0))
+    expected *= 1.0 - 0.5 * surface.scattering
+    assert np.allclose(path.reflection, expected)
+
+    obj = _speaker()
+    listener = np.array([0.0, -20.0, 0.0])
+    dry = _settings(air_absorption=False)
+    wet = _settings(air_absorption=True, air_absorption_strength=10.0)
+    dry_impulses = _render_impulses(obj, listener, [], None, dry, length=9600, channels=2)
+    wet_impulses = _render_impulses(obj, listener, [], None, wet, length=9600, channels=2)
+    dry_energy = [float(np.sum(trace * trace)) for trace in dry_impulses]
+    wet_energy = [float(np.sum(trace * trace)) for trace in wet_impulses]
+    assert all(value > 0.0 for value in wet_energy)
+    assert wet_energy[0] > wet_energy[1] > wet_energy[2]
+    assert all(wet_energy[band] < dry_energy[band] for band in range(3))
+
+    # The shared backend preserves all requested surround channel shapes.
+    for channels in (6, 8):
+        impulses = _render_impulses(
+            obj, np.array([1.0, 0.0, 0.0]), [], None, dry,
+            length=4800, channels=channels,
+        )
+        for trace in impulses:
+            assert trace.shape == (4800, channels)
+            assert np.all(np.isfinite(trace))
+        assert any(np.any(trace) for trace in impulses)
+
+
+def _room_surfaces():
+    surfaces = []
+    surfaces += _quad([(-5, -5, -5), (5, -5, -5), (5, 5, -5), (-5, 5, -5)], scattering=1.0)
+    surfaces += _quad([(-5, -5, 5), (5, -5, 5), (5, 5, 5), (-5, 5, 5)], scattering=1.0)
+    surfaces += _quad([(-5, -5, -5), (5, -5, -5), (5, -5, 5), (-5, -5, 5)], scattering=1.0)
+    surfaces += _quad([(-5, 5, -5), (5, 5, -5), (5, 5, 5), (-5, 5, 5)], scattering=1.0)
+    surfaces += _quad([(-5, -5, -5), (-5, 5, -5), (-5, 5, 5), (-5, -5, 5)], scattering=1.0)
+    surfaces += _quad([(5, -5, -5), (5, 5, -5), (5, 5, 5), (5, -5, 5)], scattering=1.0)
+    return surfaces
+
+
+def _check_echogram_and_causality():
+    surfaces = _room_surfaces()
+    bounds = (np.array([-5.0, -5.0, -5.0]), np.array([5.0, 5.0, 5.0]))
+    settings = _settings(diffuse_reverb=True)
+    obj = _speaker((0.0, -2.0, 0.0))
+    listener = np.array([0.0, 0.0, 0.0])
+    enclosed = _render_impulses(
+        obj, listener, surfaces, bounds, settings,
+        length=48000, channels=2, ray_count=64, bounces=6,
+    )
+    late = int(0.05 * 48000)
+    assert any(float(np.sum(trace[late:] ** 2)) > 1.0e-12 for trace in enclosed)
+    direct_delay = 2.0 / 343.0
+    first_expected = int(math.floor(direct_delay * 48000))
+    for trace in enclosed:
+        assert np.all(np.isfinite(trace))
+        assert not np.any(trace[:first_expected])
+
+    # The same source/listener in an empty world gets no diffuse late field.
+    open_world = _render_impulses(
+        obj, listener, [], None, settings,
+        length=48000, channels=2, ray_count=64, bounces=6,
+    )
+    for trace in open_world:
+        assert not np.any(trace[late:])
+        assert not np.any(trace[:first_expected])
+
+
+def _check_cache_reuse_and_invalidation():
+    surfaces = _room_surfaces()
+    bounds = (np.array([-5.0, -5.0, -5.0]), np.array([5.0, 5.0, 5.0]))
+    settings = _settings(diffuse_reverb=False)
+    obj = _speaker((0.0, -2.0, 0.0))
+    cache = raytrace.RayTraceCache()
+    original = raytrace._trace_source_rays
+    calls = []
+
+    def counting_trace(*args):
+        calls.append(args)
+        return original(*args)
+
+    raytrace._trace_source_rays = counting_trace
+    try:
+        first = _render_impulses(
+            obj, np.array([0.0, 0.0, 0.0]), surfaces, bounds, settings,
+            length=4800, channels=2, cache=cache, ray_count=16, bounces=2,
+        )
+        second = _render_impulses(
+            obj, np.array([1.0, 0.0, 0.0]), surfaces, bounds, settings,
+            length=4800, channels=2, cache=cache, ray_count=16, bounces=2,
+        )
+        assert len(calls) == 1, "listener-only update retraced source rays"
+        assert not np.allclose(first[0], second[0]), "listener response did not change"
+
+        changed = []
+        for index, surface in enumerate(surfaces):
+            absorption = surface.absorption.copy()
+            if index == 0:
+                absorption[:] = 0.8
+            changed.append(
+                renderer.Surface(
+                    surface.vertices.copy(), surface.normal.copy(), surface.area,
+                    absorption, surface.scattering, surface.transmission,
+                )
+            )
+        _render_impulses(
+            obj, np.array([0.0, 0.0, 0.0]), changed, bounds, settings,
+            length=4800, channels=2, cache=cache, ray_count=16, bounces=2,
+        )
+        assert len(calls) == 2, "material edit did not invalidate the ray cache"
+    finally:
+        raytrace._trace_source_rays = original
+
+
+def _check_edge_cases():
+    # Closely spaced transmissive walls must not be skipped by a fixed advance.
+    gap = 5.0e-5
+    walls = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)], transmission=0.25
+    )
+    walls += _quad(
+        [(gap, -2, -2), (gap, 2, -2), (gap, 2, 2), (gap, -2, 2)],
+        transmission=0.25,
+    )
+    amplitude, hits = raytrace.RayTraceBVH(walls).segment_transmission(
+        (-1.0, 0.3, 0.2), (1.0, 0.3, 0.2)
+    )
+    assert len(hits) == 2 and abs(amplitude - 0.25) < 1.0e-8
+    assert abs(hits[1].distance - gap) < 1.0e-7
+
+    # Parallel walls must permit returning to the same surface after a bounce.
+    parallel = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        absorption=(0, 0, 0), scattering=0.0, transmission=0.0,
+    )
+    parallel += _quad(
+        [(1, -2, -2), (1, 2, -2), (1, 2, 2), (1, -2, 2)],
+        absorption=(0, 0, 0), scattering=0.0, transmission=0.0,
+    )
+    traced = _trace_fixed_directions(
+        _speaker((0.5, 0.3, 0.2)), parallel, [[1, 0, 0]], bounces=5
+    )
+    assert len(traced[0].hits) == 5
+    points = [hit.point[0] for hit in traced[0].hits]
+    assert np.allclose(points, [1.0, 0.0, 1.0, 0.0, 1.0], atol=1.0e-6)
+
+    # A diffuse reflection must stay on the side the ray arrived from.
+    wall = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        absorption=(0, 0, 0), scattering=1.0, transmission=0.0,
+    )
+    scattered = _trace_fixed_directions(
+        _speaker((-1.0, 0.3, 0.2)), wall, [[1, 0, 0]] * 32, bounces=1, seed=23
+    )
+    for ray in scattered:
+        hit = ray.hits[0]
+        assert hit.diffuse and not hit.transmitted
+        assert abs(float(np.linalg.norm(hit.outgoing)) - 1.0) < 1.0e-8
+        assert hit.outgoing[0] <= 1.0e-12
+
+    # Reflection/transmission branches conserve expected band energy and
+    # transmitted rays continue to later surfaces.
+    branch_wall = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        absorption=(0.1, 0.2, 0.3), scattering=0.0, transmission=0.2,
+    )
+    branches = _trace_fixed_directions(
+        _speaker((-1.0, 0.3, 0.2)), branch_wall, [[1, 0, 0]] * 400,
+        bounces=1, seed=99,
+    )
+    transmitted = [ray.hits[0] for ray in branches if ray.hits and ray.hits[0].transmitted]
+    reflected = [ray.hits[0] for ray in branches if ray.hits and not ray.hits[0].transmitted]
+    absorbed = [ray for ray in branches if not ray.hits]
+    assert 40 <= len(transmitted) <= 120
+    assert 190 <= len(reflected) <= 290
+    assert 40 <= len(absorbed) <= 120
+    expected_reflection = np.array([0.7, 0.6, 0.5]) / 0.6
+    for hit in transmitted:
+        assert np.allclose(hit.weight, 1.0)
+        assert np.allclose(hit.outgoing, [1.0, 0.0, 0.0])
+    for hit in reflected:
+        assert np.allclose(hit.weight, expected_reflection)
+        assert np.allclose(hit.outgoing, [-1.0, 0.0, 0.0])
+    transparent = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        absorption=(0, 0, 0), scattering=0.0, transmission=1.0,
+    ) + _quad(
+        [(1, -2, -2), (1, 2, -2), (1, 2, 2), (1, -2, 2)],
+        absorption=(0, 0, 0), scattering=1.0, transmission=0.0,
+    )
+    continued = _trace_fixed_directions(
+        _speaker((-1.0, 0.3, 0.2)), transparent, [[1, 0, 0]], bounces=2
+    )
+    assert len(continued[0].hits) == 2
+    assert continued[0].hits[0].transmitted
+    assert continued[0].hits[1].diffuse
+
+    # An opaque re-crossing of an earlier bounce surface blocks the final leg.
+    opaque_a = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        absorption=(0.1, 0.1, 0.1), scattering=0.0, transmission=0.0,
+    )
+    opaque_b = _quad(
+        [(-1, -2, -2), (-1, 2, -2), (-1, 2, 2), (-1, -2, 2)],
+        absorption=(0.1, 0.1, 0.1), scattering=0.0, transmission=0.0,
+    )
+    source = np.array([-0.5, 0.3, 0.2])
+    listener = np.array([0.5, 0.3, 0.2])
+    sequence = (0, 2)
+    path = renderer._evaluate_image_path(
+        source, listener, sequence, opaque_a + opaque_b, allow_transmission=True
+    )
+    assert path is not None and len(path.points) == 2
+    settings = _settings(max_reflections=2)
+    blocked = raytrace._path_amplitudes(
+        _speaker(source), path, listener, opaque_a + opaque_b, settings,
+        raytrace.RayTraceBVH(opaque_a + opaque_b), sequence=sequence,
+    )
+    assert blocked is None, "opaque final-leg re-crossing was ignored"
+    clear_a = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        absorption=(0.1, 0.1, 0.1), scattering=0.0, transmission=0.25,
+    )
+    clear_surfaces = clear_a + opaque_b
+    clear_path = renderer._evaluate_image_path(
+        source, listener, sequence, clear_surfaces, allow_transmission=True
+    )
+    clear = raytrace._path_amplitudes(
+        _speaker(source), clear_path, listener, clear_surfaces, settings,
+        raytrace.RayTraceBVH(clear_surfaces), sequence=sequence,
+    )
+    assert clear is not None and np.all(np.isfinite(clear))
+
+
+def _check_cache_keys_speed_and_noise():
+    surfaces = _room_surfaces()
+    bounds = (np.array([-5.0, -5.0, -5.0]), np.array([5.0, 5.0, 5.0]))
+    cache = raytrace.RayTraceCache()
+    original = raytrace._trace_source_rays
+    calls = []
+    raytrace._trace_source_rays = lambda *args: (calls.append(args) or original(*args))
+    try:
+        base = _speaker((0.0, -2.0, 0.0))
+        cache.get_rays(base, surfaces, 4, 1, 100.0, 17)
+        assert len(calls) == 1
+        cache.get_rays(_speaker((0.0, -2.0, 0.0)), surfaces, 4, 1, 100.0, 17)
+        assert len(calls) == 1
+        cache.get_rays(_speaker((1.0e-7, -2.0, 0.0)), surfaces, 4, 1, 100.0, 17)
+        assert len(calls) == 2, "tiny emitter translation reused a quantized key"
+        nudged = _speaker((0.0, -2.0, 0.0))
+        nudged.blend_acoustics_emitter.power_db += 1.0e-7
+        cache.get_rays(nudged, surfaces, 4, 1, 100.0, 17)
+        assert len(calls) == 3, "tiny emitter property edit reused a quantized key"
+        cache.get_rays(nudged, surfaces, 4, 1, 100.0 + 1.0e-6, 17)
+        assert len(calls) == 4, "tiny max-distance edit reused a quantized key"
+    finally:
+        raytrace._trace_source_rays = original
+
+    assert renderer._speed_of_sound(
+        SimpleNamespace(sound_speed=310.0, temperature_c=25.0)
+    ) == 310.0
+    assert abs(
+        renderer._speed_of_sound(SimpleNamespace(temperature_c=25.0))
+        - (331.3 + 0.606 * 25.0)
+    ) < 1.0e-12
+    assert abs(
+        renderer._speed_of_sound(
+            SimpleNamespace(sound_speed=None, temperature_c=25.0)
+        )
+        - (331.3 + 0.606 * 25.0)
+    ) < 1.0e-12
+    slow = _render_impulses(
+        _speaker(), np.array([0.0, 0.0, 3.0]), [], None, _settings(),
+        speed=300.0, length=4800, channels=2,
+    )
+    fast = _render_impulses(
+        _speaker(), np.array([0.0, 0.0, 3.0]), [], None, _settings(),
+        speed=600.0, length=4800, channels=2,
+    )
+    slow_first = int(np.flatnonzero(np.any(np.abs(slow[0]) > 0.0, axis=1))[0])
+    fast_first = int(np.flatnonzero(np.any(np.abs(fast[0]) > 0.0, axis=1))[0])
+    assert slow_first > fast_first
+
+    # Noise factories passed through the shared renderer reach echogram fields.
+    settings = _settings(diffuse_reverb=True)
+    factory_calls = []
+
+    def noise_factory(length, sample_rate, decay, seed):
+        factory_calls.append((length, sample_rate, decay, seed))
+        t = np.arange(length, dtype=np.float64) / sample_rate
+        return np.sin(2.0 * math.pi * 1000.0 * t + seed * 1.0e-3)
+
+    frame = _frame(np.zeros(3))
+    _render_impulses(
+        _speaker((0.0, -2.0, 0.0)), np.zeros(3), surfaces, bounds, settings,
+        length=4800, channels=2, ray_count=32, bounces=3,
+        noise_factory=noise_factory,
+    )
+    renderer._speaker_impulse_response(
+        _speaker((0.0, -2.0, 0.0)), frame[0], frame[1], frame[2], frame[3],
+        surfaces, bounds, settings, 48000, 4800, 343.0, 17,
+        channels=2, noise_factory=noise_factory,
+    )
+    assert len(factory_calls) == 12, factory_calls
+    assert all(call[0] == 4800 and call[1] == 48000 for call in factory_calls)
+    first_seeds = {call[3] for call in factory_calls[:6]}
+    assert len(first_seeds) == 6, first_seeds
+
+
+def _check_normalization_alignment():
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    bpy.ops.mesh.primitive_cube_add(size=10.0)
+    room = bpy.context.object
+    material = bpy.data.materials.new("Raytrace Normalization Material")
+    room.data.materials.append(material)
+    material.blend_acoustics.absorption_low = 0.1
+    material.blend_acoustics.absorption_mid = 0.1
+    material.blend_acoustics.absorption_high = 0.1
+    material.blend_acoustics.scattering = 1.0
+    bpy.ops.blend_acoustics.add_listener()
+    listener = bpy.context.object
+    listener.location = (0.0, 0.0, 0.0)
+    bpy.ops.blend_acoustics.add_speaker(mode="POINT")
+    speaker = bpy.context.object
+    speaker.location = (0.0, -2.0, 0.0)
+    settings = bpy.context.scene.blend_acoustics
+    settings.use_viewport_listener = False
+    settings.acoustic_backend = "RAYTRACE"
+    settings.duration = 0.1
+    settings.sound_speed = 300.0
+    settings.sample_rate = "48000"
+    settings.channel_layout = "STEREO"
+    settings.max_reflections = 0
+    settings.diffuse_reverb = True
+    settings.air_absorption = False
+    settings.normalize = True
+    settings.realtime_loop = False
+    settings.realtime_gpu = False
+    settings.raytrace_rays = 32
+    settings.realtime_raytrace_rays = 32
+    settings.raytrace_bounces = 3
+    settings.realtime_raytrace_bounces = 3
+    settings.output_path = "/tmp/opencode/raytrace_normalization.wav"
+
+    source = renderer._generated_signal(48000)
+    assert len(source) > 4800
+    assert float(np.max(np.abs(source[:4800]))) < 0.8 * float(np.max(np.abs(source)))
+    surfaces, bounds = renderer._scene_surfaces(bpy.context.scene, settings.max_surfaces)
+    settings.diffuse_reverb = False
+    direct_reference = renderer._normalization_reference_peak(
+        source, speaker, settings, surfaces, bounds, 48000, seed=17
+    )
+    settings.diffuse_reverb = True
+    energies = raytrace.reference_echogram_band_energies(
+        speaker, surfaces, bounds, settings, 48000, 300.0, seed=17
+    )
+    assert energies is not None and np.any(energies > 0.0)
+    masks = renderer._band_masks(len(source), 48000)
+    bands = renderer._split_bands(source, masks)
+    variance = sum(
+        float(np.mean(bands[band] ** 2)) * max(0.0, float(energies[band]))
+        for band in range(3)
+    )
+    expected = max(direct_reference, 4.0 * math.sqrt(max(0.0, variance)))
+    actual = renderer._normalization_reference_peak(
+        source, speaker, settings, surfaces, bounds, 48000, seed=17
+    )
+    assert abs(actual - expected) < 1.0e-12, (actual, expected)
+
+    # Offline uses the full decoded source and preview must match its gain.
+    result = renderer.render_scene(bpy.context.scene)
+    assert not result["warnings"], result["warnings"]
+    with wavfile.open(result["path"], "rb") as handle:
+        channels = handle.getnchannels()
+        frames = handle.getnframes()
+        raw = handle.readframes(frames)
+    assert channels == 2 and frames == 4800, (channels, frames)
+    offline = np.frombuffer(raw, dtype="<i2").reshape(-1, channels).astype(
+        np.float64
+    ) / 32767.0
+    assert bpy.ops.blend_acoustics.realtime() == {"FINISHED"}
+    state = realtime._state
+    assert state is not None and state.active
+    deadline = time.monotonic() + 30.0
+    while state._convolution_future is not None and time.monotonic() < deadline:
+        state.update()
+        time.sleep(0.01)
+    state.update()
+    assert state._convolution_future is None
+    record = state._convolution_records[0]
+    assert "error" not in record, record
+    preview = np.asarray(record["sound"].data(), dtype=np.float64)
+    assert preview.shape[1] == 2 and len(preview) >= len(offline)
+    difference = float(np.sqrt(np.mean((preview[: len(offline)] - offline) ** 2)))
+    assert difference < 0.001, difference
+    assert bpy.ops.blend_acoustics.stop() == {"FINISHED"}
+
+
+def _check_offline_preview_integration():
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    bpy.ops.blend_acoustics.add_listener()
+    listener = bpy.context.object
+    listener.location = (0.0, 0.0, 0.0)
+    bpy.ops.blend_acoustics.add_speaker(mode="POINT")
+    speaker = bpy.context.object
+    speaker.location = (0.0, -2.0, 0.0)
+    settings = bpy.context.scene.blend_acoustics
+    settings.use_viewport_listener = False
+    settings.acoustic_backend = "RAYTRACE"
+    settings.duration = 0.35
+    settings.sample_rate = "48000"
+    settings.channel_layout = "STEREO"
+    settings.max_reflections = 0
+    settings.diffuse_reverb = False
+    settings.air_absorption = False
+    settings.normalize = True
+    settings.realtime_loop = False
+    settings.realtime_gpu = False
+    settings.raytrace_rays = 16
+    settings.realtime_raytrace_rays = 16
+    settings.raytrace_bounces = 2
+    settings.realtime_raytrace_bounces = 2
+    settings.output_path = "/tmp/opencode/raytrace_integration.wav"
+
+    result = renderer.render_scene(bpy.context.scene)
+    assert not result["warnings"], result["warnings"]
+    with wavfile.open(result["path"], "rb") as handle:
+        channels = handle.getnchannels()
+        frames = handle.getnframes()
+        raw = handle.readframes(frames)
+    assert channels == 2 and frames == 16800, (channels, frames)
+    offline = np.frombuffer(raw, dtype="<i2").reshape(-1, channels).astype(
+        np.float64
+    ) / 32767.0
+    assert np.any(offline)
+
+    assert bpy.ops.blend_acoustics.realtime() == {"FINISHED"}
+    state = realtime._state
+    assert state is not None and state.active
+    deadline = time.monotonic() + 30.0
+    while state._convolution_future is not None and time.monotonic() < deadline:
+        state.update()
+        time.sleep(0.01)
+    state.update()
+    assert state._convolution_future is None, "RAYTRACE preview worker did not finish"
+    assert state._convolution_records, "RAYTRACE preview produced no graph"
+    record = state._convolution_records[0]
+    assert "error" not in record, record
+    preview = np.asarray(record["sound"].data(), dtype=np.float64)
+    assert preview.shape[1] == 2 and len(preview) >= len(offline)
+    difference = float(np.sqrt(np.mean((preview[: len(offline)] - offline) ** 2)))
+    assert difference < 0.001, difference
+    assert bpy.ops.blend_acoustics.stop() == {"FINISHED"}
+
+
+def main():
+    blend_acoustics.register()
+    try:
+        _check_bvh_and_transmission()
+        _check_material_and_air()
+        _check_echogram_and_causality()
+        _check_cache_reuse_and_invalidation()
+        _check_edge_cases()
+        _check_cache_keys_speed_and_noise()
+        _check_normalization_alignment()
+        _check_offline_preview_integration()
+        print("RAYTRACE BVH, ECHOGRAM, CACHE, AND RENDER TEST PASSED")
+    finally:
+        if realtime._state is not None:
+            try:
+                bpy.ops.blend_acoustics.stop()
+            except Exception:
+                pass
+        blend_acoustics.unregister()
+
+
+if __name__ == "__main__":
+    main()
