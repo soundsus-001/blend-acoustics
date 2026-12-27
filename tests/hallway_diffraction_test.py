@@ -12,7 +12,7 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import blend_acoustics
-from blend_acoustics import cycles, renderer
+from blend_acoustics import cycles, realtime, renderer
 
 
 def _quad_surfaces(vertices, absorption=0.1):
@@ -165,6 +165,80 @@ def main():
                 "the real Cycles path must produce corner energy"
             )
             assert np.all(np.isfinite(rendered[band]))
+
+        # A sealed opaque box with transmission 0 must stay silent outside,
+        # including real-time Cycles preview: edges between solid faces are not
+        # open diffraction corners, and edge reflections cannot tunnel out.
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.ops.mesh.primitive_cube_add(size=4.0)
+        box = bpy.context.object
+        material = bpy.data.materials.new("Sealed Opaque Box")
+        box.data.materials.append(material)
+        material.blend_acoustics.absorption_low = 0.1
+        material.blend_acoustics.absorption_mid = 0.1
+        material.blend_acoustics.absorption_high = 0.1
+        material.blend_acoustics.scattering = 0.5
+        material.blend_acoustics.transmission = 0.0
+        bpy.ops.blend_acoustics.add_listener()
+        listener_obj = bpy.context.object
+        listener_obj.location = (4.0, 0.0, 0.0)
+        bpy.ops.blend_acoustics.add_speaker(mode="POINT")
+        speaker_obj = bpy.context.object
+        speaker_obj.location = (0.0, 0.0, 0.0)
+        bpy.context.view_layer.update()
+
+        settings.use_viewport_listener = False
+        settings.duration = 0.2
+        settings.max_reflections = 2
+        settings.air_absorption = False
+        settings.normalize = False
+        settings.realtime_loop = False
+        settings.realtime_gpu = False
+        settings.sample_rate = "48000"
+        settings.channel_layout = "STEREO"
+        settings.cycles_device = "CPU"
+        settings.cycles_resolution = 32
+        settings.realtime_cycles_resolution = 32
+        settings.realtime_cycles_samples = 1
+
+        surfaces, bounds = renderer._scene_surfaces(bpy.context.scene, 128)
+        frame = renderer._listener_frame(bpy.context.scene)
+        source = np.array(tuple(speaker_obj.matrix_world.translation), dtype=np.float64)
+        listener = np.array(tuple(listener_obj.matrix_world.translation), dtype=np.float64)
+        assert renderer._diffraction_paths(source, listener, surfaces) == []
+
+        for backend in ("IMAGE_SOURCE", "RAYTRACE"):
+            settings.acoustic_backend = backend
+            impulses = renderer._speaker_impulse_response(
+                speaker_obj, listener, frame[1], frame[2], frame[3],
+                surfaces, bounds, settings, 48000, 9600, 343.0, 17,
+                channels=2,
+            )
+            assert all(not np.any(impulse) for impulse in impulses), backend
+
+        settings.acoustic_backend = "CYCLES"
+        cycles_impulses = cycles._impulse_from_panorama(
+            np.zeros((16, 32), dtype=np.float64),
+            np.zeros((16, 32, 3), dtype=np.float64),
+            listener, frame[1], frame[2], frame[3], speaker_obj, settings,
+            [np.zeros(1, dtype=np.float64) for _ in range(3)],
+            48000, 9600, 343.0, 2, surfaces, bounds, 17,
+            convolve_source=False,
+        )
+        assert all(not np.any(impulse) for impulse in cycles_impulses)
+
+        assert bpy.ops.blend_acoustics.realtime() == {"FINISHED"}
+        state = realtime._state
+        assert state is not None and state.active
+        records = [
+            record for record in state._convolution_records
+            if not record["fading_out"]
+        ]
+        assert len(records) == 1
+        data = np.asarray(records[0]["sound"].data(), dtype=np.float64)
+        assert float(np.max(np.abs(data))) <= 1.0e-9
+        assert bpy.ops.blend_acoustics.stop() == {"FINISHED"}
         print("HALLWAY DIFFRACTION TEST PASSED")
     finally:
         blend_acoustics.unregister()

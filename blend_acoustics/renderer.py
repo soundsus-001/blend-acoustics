@@ -181,6 +181,35 @@ def _point_in_triangle(point, triangle):
     return u >= -tolerance and v >= -tolerance and w >= -tolerance
 
 
+def _reflection_on_physical_edge(point, surface_index, surfaces):
+    """Reject a specular hit sitting on an edge shared with a non-coplanar face.
+
+    A closed opaque box must not reflect through its corners.  Coplanar
+    triangulation diagonals remain valid because their shared face normals
+    are parallel.
+    """
+    surface = surfaces[surface_index]
+    vertices = surface.vertices
+    tolerance = 1.0e-5
+    near_edge = any(
+        _point_segment_distance(point, vertices[first], vertices[second])
+        <= tolerance
+        for first, second in ((0, 1), (1, 2), (2, 0))
+    )
+    if not near_edge:
+        return False
+    for index, other in enumerate(surfaces):
+        if index == surface_index:
+            continue
+        if abs(float(np.dot(surface.normal, other.normal))) >= 1.0 - 1.0e-5:
+            continue
+        if abs(float(np.dot(point - other.vertices[0], other.normal))) > tolerance:
+            continue
+        if _point_in_triangle(point, other.vertices):
+            return True
+    return False
+
+
 def _ray_plane_hit(origin, target, surface):
     """Return the hit on a triangle for the segment origin -> target."""
     direction = target - origin
@@ -528,6 +557,8 @@ def _evaluate_image_path(source, receiver, sequence, surfaces, allow_transmissio
         hit = _ray_plane_hit(origin, images[index], surfaces[surface_index])
         if hit is None:
             return None
+        if _reflection_on_physical_edge(hit, surface_index, surfaces):
+            return None
         points.append(hit)
         origin = hit
 
@@ -632,6 +663,72 @@ def _segment_clear_for_diffraction(start, end, surfaces, edge_point):
     return True
 
 
+def _same_diffraction_edge_sector(a, b, edge_surface_indices, surfaces, source, receiver):
+    """Return whether both endpoints lie in the same free-space wedge at an edge.
+
+    A sealed box edge joins two faces that separate its interior from the open
+    exterior.  Source and listener are then in different local sectors around
+    the edge, so no diffraction path can cross the solid surface.  An open
+    L-corner leaves both endpoints in the same sector and still diffracts.
+    """
+    edge = b - a
+    edge_length = float(np.linalg.norm(edge))
+    if edge_length <= 1.0e-6:
+        return False
+    edge_unit = edge / edge_length
+    reference = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    if abs(float(np.dot(edge_unit, reference))) > 0.9:
+        reference = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    basis_x = reference - edge_unit * float(np.dot(reference, edge_unit))
+    basis_x /= max(float(np.linalg.norm(basis_x)), 1.0e-12)
+    basis_y = np.cross(edge_unit, basis_x)
+
+    def angle(vector):
+        perpendicular = vector - edge_unit * float(np.dot(vector, edge_unit))
+        x = float(np.dot(perpendicular, basis_x))
+        y = float(np.dot(perpendicular, basis_y))
+        if math.hypot(x, y) <= 1.0e-8:
+            return None
+        return math.atan2(y, x)
+
+    face_angles = []
+    for index in edge_surface_indices:
+        for vertex in surfaces[index].vertices:
+            value = angle(vertex - a)
+            if value is not None:
+                face_angles.append(value)
+                break
+    if not face_angles:
+        return False
+    unique_angles = []
+    for value in face_angles:
+        if not any(
+            abs(((value - existing + math.pi) % (2.0 * math.pi)) - math.pi) <= 1.0e-6
+            for existing in unique_angles
+        ):
+            unique_angles.append(value)
+
+    source_angle = angle(source - a)
+    receiver_angle = angle(receiver - a)
+    if source_angle is None or receiver_angle is None:
+        return False
+
+    def arc_crosses_face(start, end):
+        span = (end - start) % (2.0 * math.pi)
+        for value in unique_angles:
+            relative = (value - start) % (2.0 * math.pi)
+            if 1.0e-7 < relative < span - 1.0e-7:
+                return True
+        return False
+
+    # Same sector means at least one of the two arcs between the endpoints
+    # does not cross a face plane.  Different sectors have a face on each arc.
+    return not (
+        arc_crosses_face(source_angle, receiver_angle)
+        and arc_crosses_face(receiver_angle, source_angle)
+    )
+
+
 def _diffraction_paths(source, receiver, surfaces, max_paths=24):
     """Approximate the first edge-diffracted arrivals around a shadowing wall.
 
@@ -654,6 +751,10 @@ def _diffraction_paths(source, receiver, surfaces, max_paths=24):
     for _, _, a, b, edge_surface_indices in _diffraction_edge_candidates(
         source, receiver, surfaces
     ):
+        if not _same_diffraction_edge_sector(
+            a, b, edge_surface_indices, surfaces, source, receiver
+        ):
+            continue
         # The midpoint is the usual case for a vertical corridor corner.  Try
         # quarter points as a fallback for an edge whose midpoint is occluded.
         for fraction in (0.5, 0.25, 0.75):
