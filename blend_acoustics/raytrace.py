@@ -41,6 +41,39 @@ from .renderer import (
 )
 
 
+# Defensive limits keep malformed scenes or direct API calls from allocating
+# unbounded BVH nodes, ray-trace state, or GPU buffers.  Normal settings stay
+# well below these ceilings.
+_MAX_BVH_TRIANGLES = 65536
+_MAX_TRACE_RAYS = 8192
+_MAX_TRACE_BOUNCES = 64
+_MAX_TRANSMISSION_EVENTS = 128
+
+
+def _finite_vertices(value):
+    try:
+        vertices = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if vertices.shape != (3, 3) or not np.all(np.isfinite(vertices)):
+        return None
+    return vertices
+
+
+def _finite_vector(value, size=3):
+    try:
+        vector = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if vector.shape != (size,) or not np.all(np.isfinite(vector)):
+        return None
+    return vector
+
+
+def _render_uses_gpu(settings):
+    return bool(getattr(settings, "realtime_gpu", False))
+
+
 @dataclass
 class BVHHit:
     """A nearest triangle hit, with distance measured in world units."""
@@ -158,53 +191,164 @@ def _node_entry(node, origin, direction, maximum):
 
 
 class RayTraceBVH:
-    """A median-split bounding-volume hierarchy over acoustic triangles."""
+    """A median-split bounding-volume hierarchy over acoustic triangles.
+
+    Construction is iterative and geometry is sanitized first so non-finite
+    vertices, degenerate triangles, or unusually large meshes cannot drive
+    recursion depth or allocate unbounded node arrays.  Valid triangle indices
+    always refer to the original ``surfaces`` tuple, keeping material lookups
+    aligned even when a malformed triangle is skipped.
+    """
 
     def __init__(self, surfaces, leaf_size=4):
         self.surfaces = tuple(surfaces)
-        self.leaf_size = max(1, int(leaf_size))
+        try:
+            self.leaf_size = max(1, min(64, int(leaf_size)))
+        except (TypeError, ValueError, OverflowError):
+            self.leaf_size = 4
         self.nodes = []
-        if self.surfaces:
-            self._build(tuple(range(len(self.surfaces))))
+        self._gpu_payload = None
+        self._valid_indices = ()
+        valid = []
+        for index, surface in enumerate(self.surfaces):
+            vertices = _finite_vertices(getattr(surface, "vertices", None))
+            normal = _finite_vector(getattr(surface, "normal", None))
+            if vertices is None or normal is None:
+                continue
+            if float(np.linalg.norm(normal)) <= 1.0e-12:
+                continue
+            cross = np.cross(vertices[1] - vertices[0], vertices[2] - vertices[0])
+            if not np.all(np.isfinite(cross)):
+                continue
+            if float(np.linalg.norm(cross)) <= 1.0e-12:
+                continue
+            try:
+                absorption = np.asarray(surface.absorption, dtype=np.float64)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if absorption.shape != (3,) or not np.all(np.isfinite(absorption)):
+                continue
+            coefficients = []
+            for name in ("scattering", "transmission"):
+                try:
+                    value = float(getattr(surface, name))
+                except (AttributeError, TypeError, ValueError):
+                    value = float("nan")
+                if not math.isfinite(value):
+                    break
+                coefficients.append(value)
+            if len(coefficients) != 2:
+                continue
+            valid.append(index)
+            if len(valid) >= _MAX_BVH_TRIANGLES:
+                break
+        self._valid_indices = tuple(valid)
+        if valid:
+            self._build(self._valid_indices)
 
-    def _build(self, indices):
+    def _new_node(self, indices):
         points = np.concatenate(
-            [self.surfaces[index].vertices for index in indices], axis=0
+            [
+                np.asarray(self.surfaces[index].vertices, dtype=np.float64)
+                for index in indices
+            ],
+            axis=0,
         )
         minimum = points.min(axis=0)
         maximum = points.max(axis=0)
         node_index = len(self.nodes)
         self.nodes.append(_BVHNode(minimum, maximum))
-        if len(indices) <= self.leaf_size:
-            self.nodes[node_index].indices = tuple(indices)
-            return node_index
-
-        axis = int(np.argmax(maximum - minimum))
-        ordered = sorted(
-            indices,
-            key=lambda index: float(np.mean(self.surfaces[index].vertices[:, axis])),
-        )
-        middle = len(ordered) // 2
-        left = self._build(tuple(ordered[:middle]))
-        right = self._build(tuple(ordered[middle:]))
-        self.nodes[node_index].left = left
-        self.nodes[node_index].right = right
         return node_index
+
+    def _build(self, indices):
+        root = self._new_node(indices)
+        stack = [(root, tuple(indices))]
+        while stack:
+            node_index, group = stack.pop()
+            if len(group) <= self.leaf_size:
+                self.nodes[node_index].indices = tuple(group)
+                continue
+            node = self.nodes[node_index]
+            extent = node.maximum - node.minimum
+            axis = int(np.argmax(extent)) if extent.size else 0
+            ordered = sorted(
+                group,
+                key=lambda index: float(
+                    np.mean(
+                        np.asarray(
+                            self.surfaces[index].vertices, dtype=np.float64
+                        )[:, axis]
+                    )
+                ),
+            )
+            middle = len(ordered) // 2
+            if middle <= 0 or middle >= len(ordered):
+                self.nodes[node_index].indices = tuple(group)
+                continue
+            left_group = tuple(ordered[:middle])
+            right_group = tuple(ordered[middle:])
+            left_index = self._new_node(left_group)
+            right_index = self._new_node(right_group)
+            self.nodes[node_index].left = left_index
+            self.nodes[node_index].right = right_index
+            # Process left first without Python recursion.
+            stack.append((right_index, right_group))
+            stack.append((left_index, left_group))
+
+    def gpu_triangles(self, max_triangles=4096):
+        """Return a triangle payload for the GPU broad-phase, or None.
+
+        Invalid or over-limit triangles stay degenerate so the GPU batch never
+        returns a surface index that the sanitized CPU BVH would skip.
+        """
+        if self._gpu_payload is not None:
+            return self._gpu_payload
+        if (
+            not self._valid_indices
+            or len(self.surfaces) > max_triangles
+            or max_triangles <= 0
+        ):
+            return None
+        triangles = np.zeros((len(self.surfaces), 3, 3), dtype=np.float64)
+        for index in self._valid_indices:
+            triangles[index] = np.asarray(
+                self.surfaces[index].vertices, dtype=np.float64
+            )
+        self._gpu_payload = triangles
+        return triangles
 
     def ray_cast(self, origin, direction, max_distance=None, ignore=()):
         """Return the nearest hit within ``max_distance`` world units."""
         if not self.nodes:
             return None
-        origin = np.asarray(origin, dtype=np.float64)
-        direction = np.asarray(direction, dtype=np.float64)
+        try:
+            origin = np.asarray(origin, dtype=np.float64)
+            direction = np.asarray(direction, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if origin.shape != (3,) or direction.shape != (3,):
+            return None
+        if not (np.all(np.isfinite(origin)) and np.all(np.isfinite(direction))):
+            return None
         length = float(np.linalg.norm(direction))
-        if length <= _EPSILON:
+        if length <= _EPSILON or not math.isfinite(length):
             return None
         direction = direction / length
-        maximum = float("inf") if max_distance is None else float(max_distance)
+        if max_distance is None:
+            maximum = float("inf")
+        else:
+            try:
+                maximum = float(max_distance)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if math.isnan(maximum):
+                return None
         if maximum <= 1.0e-9:
             return None
-        ignored = set(ignore)
+        try:
+            ignored = set(int(index) for index in ignore)
+        except (TypeError, ValueError, OverflowError):
+            ignored = set()
         best = maximum
         best_index = None
         stack = [(0, 0.0)]
@@ -245,10 +389,13 @@ class RayTraceBVH:
         if best_index is None:
             return None
         surface = self.surfaces[best_index]
+        normal = _finite_vector(getattr(surface, "normal", None))
+        if normal is None:
+            normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         return BVHHit(
             best,
             origin + direction * best,
-            np.asarray(surface.normal, dtype=np.float64).copy(),
+            normal.copy(),
             best_index,
         )
 
@@ -260,19 +407,37 @@ class RayTraceBVH:
         useful to callers that need to diagnose occlusion without repeating the
         BVH traversal.
         """
-        start = np.asarray(start, dtype=np.float64)
-        end = np.asarray(end, dtype=np.float64)
+        try:
+            start = np.asarray(start, dtype=np.float64)
+            end = np.asarray(end, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0, []
+        if start.shape != (3,) or end.shape != (3,):
+            return 0.0, []
+        if not (np.all(np.isfinite(start)) and np.all(np.isfinite(end))):
+            return 0.0, []
         segment = end - start
         length = float(np.linalg.norm(segment))
+        if not math.isfinite(length):
+            return 0.0, []
         if length <= _EPSILON:
             return 1.0, []
         direction = segment / length
         current = start.copy()
         remaining = length
-        ignored = set(ignore)
+        try:
+            ignored = set(int(index) for index in ignore)
+        except (TypeError, ValueError, OverflowError):
+            ignored = set()
         transmission = 1.0
         hits = []
-        maximum_events = max(0, int(max_transmissions))
+        try:
+            maximum_events = max(
+                0,
+                min(_MAX_TRANSMISSION_EVENTS, int(max_transmissions)),
+            )
+        except (TypeError, ValueError, OverflowError):
+            maximum_events = 32
 
         for event in range(maximum_events + 1):
             hit = self.ray_cast(
@@ -342,7 +507,77 @@ def _sample_directions(obj, count, rng):
     return directions
 
 
-def _trace_source_rays(bvh, obj, ray_count, bounces, max_distance, seed):
+def _batch_ray_cast(bvh, states, active_indices, max_distance, gpu_triangles):
+    """Cast one bounce step for active rays, batching GPU work when possible."""
+    count = len(active_indices)
+    origins = np.empty((count, 3), dtype=np.float64)
+    directions = np.empty((count, 3), dtype=np.float64)
+    maximum = np.empty(count, dtype=np.float64)
+    ignored = np.full(count, -1, dtype=np.int64)
+    for position, state_index in enumerate(active_indices):
+        state = states[state_index]
+        origins[position] = state["current"]
+        directions[position] = state["direction"]
+        maximum[position] = max(0.0, max_distance - state["travelled"])
+        if state["ignored"] is not None:
+            ignored[position] = int(state["ignored"])
+    results = [None] * count
+    if gpu_triangles is not None:
+        try:
+            from .gpu_accel import ray_cast_batch
+
+            gpu_result = ray_cast_batch(
+                origins, directions, maximum, ignored, gpu_triangles
+            )
+        except Exception:
+            gpu_result = None
+        if gpu_result is not None:
+            distances, indices = gpu_result
+            for position in range(count):
+                index = int(indices[position])
+                if index < 0 or index >= len(bvh.surfaces):
+                    continue
+                if index == int(ignored[position]):
+                    continue
+                surface = bvh.surfaces[index]
+                # Refine the float32 GPU broad-phase result in float64 with the
+                # same Möller–Trumbore test used by the CPU traversal.
+                distance = _triangle_distance(
+                    origins[position], directions[position], surface
+                )
+                if (
+                    distance is None
+                    or distance <= 1.0e-9
+                    or distance >= maximum[position] - 1.0e-10
+                ):
+                    continue
+                normal = _finite_vector(getattr(surface, "normal", None))
+                if normal is None:
+                    normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                results[position] = BVHHit(
+                    distance,
+                    origins[position] + directions[position] * distance,
+                    normal.copy(),
+                    index,
+                )
+            return results
+    for position, state_index in enumerate(active_indices):
+        state = states[state_index]
+        ignore = (
+            (state["ignored"],) if state["ignored"] is not None else ()
+        )
+        results[position] = bvh.ray_cast(
+            state["current"],
+            state["direction"],
+            max_distance=maximum[position],
+            ignore=ignore,
+        )
+    return results
+
+
+def _trace_source_rays(
+    bvh, obj, ray_count, bounces, max_distance, seed, use_gpu=True
+):
     """Trace bounded Monte Carlo reflection/transmission source rays.
 
     Each surface event chooses reflection, transmission, or absorption.  The
@@ -351,31 +586,66 @@ def _trace_source_rays(bvh, obj, ray_count, bounces, max_distance, seed):
     coefficients without spawning an exponential tree of rays.  Diffuse
     reflection direction sampling is also probabilistic, while specular and
     transmitted branches continue to later bounces.
+
+    Rays advance in lockstep per bounce so each step can be submitted as one
+    GPU compute batch when Blender's main-thread GPU context is available.  The
+    CPU BVH path uses the same per-step loop and random stream, so results are
+    deterministic whether or not GPU acceleration succeeds.
     """
+    try:
+        ray_count = int(ray_count)
+        bounces = int(bounces)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    ray_count = max(0, min(_MAX_TRACE_RAYS, ray_count))
+    bounces = max(0, min(_MAX_TRACE_BOUNCES, bounces))
     if not bvh.surfaces or bounces <= 0 or ray_count <= 0:
+        return []
+    try:
+        max_distance = float(max_distance)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    if not math.isfinite(max_distance) or max_distance <= 1.0e-9:
         return []
     rng = np.random.default_rng(int(seed))
     source = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
-    directions = _sample_directions(obj, int(ray_count), rng)
-    traced = []
-    for initial_direction in directions:
-        current = source.copy()
-        direction = initial_direction.copy()
-        travelled = 0.0
-        weight = np.ones(3, dtype=np.float64)
-        ignored = set()
-        hits = []
-        surface_indices = []
-        for _ in range(int(bounces)):
-            remaining = max_distance - travelled
-            if remaining <= 1.0e-9:
-                break
-            hit = bvh.ray_cast(
-                current, direction, max_distance=remaining, ignore=ignored
-            )
+    if source.shape != (3,) or not np.all(np.isfinite(source)):
+        return []
+    directions = _sample_directions(obj, ray_count, rng)
+    states = [
+        {
+            "initial": direction.copy(),
+            "current": source.copy(),
+            "direction": direction.copy(),
+            "travelled": 0.0,
+            "weight": np.ones(3, dtype=np.float64),
+            "ignored": None,
+            "hits": [],
+            "surface_indices": [],
+            "active": True,
+        }
+        for direction in directions
+    ]
+    gpu_triangles = bvh.gpu_triangles() if use_gpu else None
+    for _ in range(bounces):
+        active_indices = [
+            index
+            for index, state in enumerate(states)
+            if state["active"] and max_distance - state["travelled"] > 1.0e-9
+        ]
+        if not active_indices:
+            break
+        hits = _batch_ray_cast(
+            bvh, states, active_indices, max_distance, gpu_triangles
+        )
+        for state_index, hit in zip(active_indices, hits):
+            state = states[state_index]
             if hit is None:
-                break
-            travelled += hit.distance
+                state["active"] = False
+                continue
+            travelled = state["travelled"] + hit.distance
+            direction = state["direction"]
+            weight = state["weight"]
             surface = bvh.surfaces[hit.index]
             transmission_energy = float(
                 np.clip(surface.transmission, 0.0, 1.0)
@@ -425,14 +695,15 @@ def _trace_source_rays(bvh, obj, ray_count, bounces, max_distance, seed):
                 transmitted = True
             else:
                 # The remaining probability is absorption; this branch ends.
-                break
+                state["active"] = False
+                continue
 
-            surface_indices.append(hit.index)
+            state["surface_indices"].append(hit.index)
             # Suppress only the immediately preceding triangle.  A ray may hit
             # the same wall again after another bounce (parallel walls are the
             # simplest example), so retaining every previous index is wrong.
-            ignored = {hit.index}
-            hits.append(
+            state["ignored"] = hit.index
+            state["hits"].append(
                 RayHitRecord(
                     point=hit.point.copy(),
                     normal=hit.normal.copy(),
@@ -440,7 +711,7 @@ def _trace_source_rays(bvh, obj, ray_count, bounces, max_distance, seed):
                     travel_distance=travelled,
                     reflection=np.sqrt(np.maximum(weight, 0.0)),
                     outgoing=outgoing.copy(),
-                    surface_indices=tuple(surface_indices),
+                    surface_indices=tuple(state["surface_indices"]),
                     transmitted=transmitted,
                     weight=weight.copy(),
                     diffuse=diffuse,
@@ -448,25 +719,41 @@ def _trace_source_rays(bvh, obj, ray_count, bounces, max_distance, seed):
             )
             # A tiny numerical offset avoids self-intersection without the old
             # 0.1 mm jump that could skip a nearby second wall.
-            current = hit.point + outgoing * 1.0e-9
-            travelled += 1.0e-9
-            direction = outgoing
-        traced.append(
-            TracedRay(initial_direction.copy(), tuple(hits), weight.copy())
+            state["current"] = hit.point + outgoing * 1.0e-9
+            state["travelled"] = travelled + 1.0e-9
+            state["direction"] = outgoing
+            state["weight"] = weight
+
+    return [
+        TracedRay(
+            state["initial"].copy(),
+            tuple(state["hits"]),
+            state["weight"].copy(),
         )
-    return traced
+        for state in states
+    ]
 
 
 def _world_signature(surfaces):
     digest = hashlib.blake2b(digest_size=16)
     for surface in surfaces:
         for value in (
-            surface.vertices,
-            surface.normal,
-            surface.absorption,
-            np.array([surface.area, surface.scattering, surface.transmission]),
+            getattr(surface, "vertices", None),
+            getattr(surface, "normal", None),
+            getattr(surface, "absorption", None),
+            np.array(
+                [
+                    getattr(surface, "area", 0.0),
+                    getattr(surface, "scattering", 0.0),
+                    getattr(surface, "transmission", 0.0),
+                ]
+            ),
         ):
-            digest.update(np.ascontiguousarray(value, dtype=np.float64).tobytes())
+            try:
+                data = np.ascontiguousarray(value, dtype=np.float64).tobytes()
+            except (TypeError, ValueError, OverflowError):
+                data = repr(value).encode("utf-8", "replace")
+            digest.update(data)
     return digest.digest()
 
 
@@ -504,36 +791,129 @@ class RayTraceCache:
 
     def get_world(self, surfaces):
         with self._lock:
-            signature = _world_signature(surfaces)
-            if signature != self._world_signature:
+            try:
+                signature = _world_signature(surfaces)
+            except Exception:
+                signature = None
+            if signature != self._world_signature or self._world is None:
+                try:
+                    world = RayTraceBVH(surfaces)
+                except Exception:
+                    # A malformed or memory-heavy scene must not poison the
+                    # cache with a half-built hierarchy.  Keep the signature
+                    # unset so a later call can retry a repaired scene.
+                    self._world_signature = None
+                    try:
+                        fallback = RayTraceBVH(())
+                    except Exception:
+                        fallback = object.__new__(RayTraceBVH)
+                        fallback.surfaces = ()
+                        fallback.leaf_size = 4
+                        fallback.nodes = []
+                        fallback._gpu_payload = None
+                        fallback._valid_indices = ()
+                    self._world = fallback
+                    self._rays.clear()
+                    return self._world
                 self._world_signature = signature
-                self._world = RayTraceBVH(surfaces)
+                self._world = world
                 self._rays.clear()
             return self._world
 
-    def get_rays(self, obj, surfaces, ray_count, bounces, max_distance, seed):
+    def get_rays(
+        self, obj, surfaces, ray_count, bounces, max_distance, seed, use_gpu=True
+    ):
         with self._lock:
             world = self.get_world(surfaces)
+            try:
+                ray_count = int(ray_count)
+                bounces = int(bounces)
+                max_distance = float(max_distance)
+                seed = int(seed)
+            except (TypeError, ValueError, OverflowError):
+                return []
             key = (
                 self._world_signature,
                 _emitter_key(obj),
-                int(ray_count),
-                int(bounces),
-                float(max_distance),
-                int(seed),
+                ray_count,
+                bounces,
+                max_distance,
+                seed,
             )
             cached = self._rays.get(key)
             if cached is not None:
                 return cached
-            traced = _trace_source_rays(
-                world, obj, ray_count, bounces, max_distance, seed
-            )
+            try:
+                traced = _trace_source_rays(
+                    world,
+                    obj,
+                    ray_count,
+                    bounces,
+                    max_distance,
+                    seed,
+                    bool(use_gpu),
+                )
+            except Exception:
+                # Leave the entry uncached so a later call can recover after
+                # transient failures instead of replaying a broken trace.
+                return []
             # Bound memory during long interactive sessions.  The BVH remains
             # valid and will be reused; only old source-ray traces are dropped.
             if len(self._rays) >= 32:
                 self._rays.clear()
             self._rays[key] = traced
             return traced
+
+
+def warm_source_rays(
+    cache,
+    obj,
+    surfaces,
+    bounds,
+    settings,
+    sample_rate,
+    output_length,
+    speed_of_sound,
+    seed=17,
+    ray_count=None,
+    bounces=None,
+):
+    """Trace and cache listener-independent source rays on the main thread.
+
+    Realtime preview workers cannot create a GPU context.  Warming the shared
+    cache on Blender's main thread lets the source-ray batch use GPU compute
+    once, while the worker still reuses the immutable cached result.
+    """
+    if cache is None or not surfaces:
+        return None
+    try:
+        rate = max(1, int(sample_rate))
+        length = max(1, int(output_length))
+        speed = max(float(speed_of_sound), _EPSILON)
+        if ray_count is None:
+            ray_count = getattr(settings, "raytrace_rays", 256)
+        if bounces is None:
+            bounces = getattr(settings, "raytrace_bounces", 4)
+        ray_count = max(1, min(_MAX_TRACE_RAYS, int(ray_count)))
+        bounces = max(0, min(_MAX_TRACE_BOUNCES, int(bounces)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if bounces <= 0:
+        return None
+    if bounds is None:
+        extent = 8.0
+    else:
+        extent = max(1.0, float(np.linalg.norm(bounds[1] - bounds[0])))
+    max_distance = max(1.0, speed * (length / rate) + 4.0 * extent + 16.0)
+    return cache.get_rays(
+        obj,
+        surfaces,
+        ray_count,
+        bounces,
+        max_distance,
+        seed,
+        use_gpu=_render_uses_gpu(settings),
+    )
 
 
 def _direct_response(obj, listener_position, surfaces, settings, bvh):
@@ -950,10 +1330,19 @@ def reference_echogram_band_energies(
         or bounds is None
     ):
         return None
-    bounces = max(0, int(getattr(settings, "raytrace_bounces", 4)))
+    bounces = max(
+        0,
+        min(_MAX_TRACE_BOUNCES, int(getattr(settings, "raytrace_bounces", 4))),
+    )
     if bounces <= 0:
         return None
-    ray_count = max(1, int(getattr(settings, "raytrace_rays", 256)))
+    ray_count = max(
+        1,
+        min(
+            _MAX_TRACE_RAYS,
+            int(getattr(settings, "raytrace_rays", 256)),
+        ),
+    )
     rate = max(1, int(sample_rate))
     # Both offline and preview normalization use the same bounded reference
     # horizon, so preview's 12-second impulse cap cannot change its gain.
@@ -968,7 +1357,13 @@ def reference_echogram_band_energies(
     # Use the offline quality counts for the reference so real-time preview's
     # reduced ray count cannot make its normalization gain drift from WAV.
     traced_rays = cache.get_rays(
-        obj, surfaces, ray_count, bounces, max_distance, int(seed)
+        obj,
+        surfaces,
+        ray_count,
+        bounces,
+        max_distance,
+        int(seed),
+        use_gpu=_render_uses_gpu(settings),
     )
     source = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
     energies = _echogram_energies(
@@ -1036,8 +1431,8 @@ def render_raytrace_speaker(
         ray_count = getattr(settings, "raytrace_rays", 256)
     if bounces is None:
         bounces = getattr(settings, "raytrace_bounces", 4)
-    ray_count = max(1, int(ray_count))
-    bounces = max(0, int(bounces))
+    ray_count = max(1, min(_MAX_TRACE_RAYS, int(ray_count)))
+    bounces = max(0, min(_MAX_TRACE_BOUNCES, int(bounces)))
 
     source = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
     if bounds is None:
@@ -1049,7 +1444,13 @@ def render_raytrace_speaker(
     # still recomputed for each receiver below.
     max_distance = max(1.0, speed * (length / rate) + 4.0 * extent + 16.0)
     traced_rays = cache.get_rays(
-        obj, surfaces, ray_count, bounces, max_distance, seed
+        obj,
+        surfaces,
+        ray_count,
+        bounces,
+        max_distance,
+        seed,
+        use_gpu=_render_uses_gpu(settings),
     )
 
     impulses = [
@@ -1064,6 +1465,7 @@ def render_raytrace_speaker(
             listener_up,
             channels,
             0,
+            speed_of_sound=speed,
         )
         for band in range(3):
             # Spatial response is band-dependent for stereo head shadow.  The
@@ -1076,6 +1478,7 @@ def render_raytrace_speaker(
                     listener_up,
                     channels,
                     band,
+                    speed_of_sound=speed,
                 )
             _add_impulse(
                 impulses[band],

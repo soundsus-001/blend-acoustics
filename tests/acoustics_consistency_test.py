@@ -1,5 +1,6 @@
 """Regression tests for shared WAV/preview acoustics and listener controls."""
 
+import math
 import os
 import sys
 import time
@@ -820,18 +821,74 @@ def _check_animated_listener_preview():
 
 
 def _check_stereo_head_related_response():
-    gains, delays = renderer._spatial_channel_response(
-        np.array([1.0, 0.0, 0.0]),
-        np.array([0.0, 0.0, -1.0]),
-        np.array([1.0, 0.0, 0.0]),
-        np.array([0.0, 1.0, 0.0]),
-        2,
-        2,
+    forward = np.array([0.0, 0.0, -1.0])
+    right = np.array([1.0, 0.0, 0.0])
+    up = np.array([0.0, 1.0, 0.0])
+    speed = 343.0
+    assert abs(renderer._EAR_DISTANCE_M - 0.175) < 1.0e-12
+    assert abs(renderer._HEAD_RADIUS_M - 0.5 * renderer._EAR_DISTANCE_M) < 1.0e-12
+    expected_itd = (renderer._HEAD_RADIUS_M / speed) * (math.pi * 0.5 + 1.0)
+    responses = []
+    for band in range(3):
+        gains, delays = renderer._spatial_channel_response(
+            right, forward, right, up, 2, band, speed_of_sound=speed
+        )
+        responses.append((gains, delays))
+        # A source on the listener's right reaches the right ear first and is
+        # partially shadowed at high frequencies on the left.
+        assert delays[0] > delays[1] >= 0.0
+        assert abs(float(delays[0]) - expected_itd) < 1.0e-9, (band, delays)
+        assert gains[0] < gains[1]
+        assert abs(float(np.sum(gains * gains)) - 1.0) < 1.0e-9
+    low_gains = responses[0][0]
+    mid_gains = responses[1][0]
+    high_gains = responses[2][0]
+    # A realistic head no longer hard-pans lateral sources: low frequencies
+    # reach both ears strongly, while higher bands increasingly shadow the far
+    # ear. The interaural separation therefore stays moderate at bass/mid.
+    assert low_gains[0] > 0.5 and low_gains[1] > 0.5
+    assert high_gains[0] / high_gains[1] < 0.5
+    assert low_gains[1] / low_gains[0] < 1.5
+    assert (
+        low_gains[1] / low_gains[0]
+        < mid_gains[1] / mid_gains[0]
+        < high_gains[1] / high_gains[0]
     )
-    # A source on the listener's right reaches the right ear first and is
-    # partially shadowed at high frequencies on the left.
-    assert delays[0] > delays[1] >= 0.0
-    assert gains[0] < gains[1]
+    assert high_gains[0] < mid_gains[0] < low_gains[0]
+
+    # Centre sources are symmetric and arrive at both ears together.
+    centre_gains, centre_delays = renderer._spatial_channel_response(
+        forward, forward, right, up, 2, 2, speed_of_sound=speed
+    )
+    assert np.allclose(centre_gains, 1.0 / math.sqrt(2.0))
+    assert np.allclose(centre_delays, 0.0)
+
+    # Slower sound increases the interaural time difference.
+    _, slow_delays = renderer._spatial_channel_response(
+        right, forward, right, up, 2, 0, speed_of_sound=300.0
+    )
+    assert slow_delays[0] > responses[0][1][0]
+
+    # Surround layouts keep adjacent-speaker panning unchanged.
+    surround, surround_delays = renderer._spatial_channel_response(
+        right, forward, right, up, 6, 0
+    )
+    assert np.allclose(
+        surround, renderer._surround_gains(right, forward, right, up, 6, 0)
+    )
+    assert surround_delays is None
+
+    # The vectorized panorama path must agree with the scalar response.
+    directions = np.array([right, forward, -right], dtype=np.float64)
+    many_gains, many_delays = renderer._spatial_channel_responses(
+        directions, forward, right, up, 2, 2, speed_of_sound=330.0
+    )
+    for index, direction in enumerate(directions):
+        scalar_gains, scalar_delays = renderer._spatial_channel_response(
+            direction, forward, right, up, 2, 2, speed_of_sound=330.0
+        )
+        assert np.allclose(many_gains[index], scalar_gains)
+        assert np.allclose(many_delays[index], scalar_delays)
 
 
 def main():

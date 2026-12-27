@@ -863,6 +863,7 @@ def _impulse_from_panorama(
             listener_up,
             channels,
             band,
+            speed_of_sound=speed_of_sound,
         )
         _add_impulse(
             impulse,
@@ -887,6 +888,7 @@ def _impulse_from_panorama(
                 listener_up,
                 channels,
                 band,
+                speed_of_sound=speed_of_sound,
             )
             _add_impulse(
                 impulse,
@@ -906,6 +908,7 @@ def _impulse_from_panorama(
                 listener_up,
                 channels,
                 band,
+                speed_of_sound=speed_of_sound,
             )
             if ear_delays is None:
                 ear_delays = np.zeros((len(xs), channels), dtype=np.float64)

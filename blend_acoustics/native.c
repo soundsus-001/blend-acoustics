@@ -31,6 +31,9 @@ static uint64_t random_next(uint64_t *state) {
 }
 
 static int random_below(uint64_t *state, int limit) {
+    if (limit <= 1) {
+        return 0;
+    }
     return (int)(random_next(state) % (uint64_t)limit);
 }
 
@@ -110,6 +113,11 @@ int ba_reflection_sequences(
 ) {
     if (surface_count <= 0 || max_depth <= 0 || max_paths <= 0 ||
         lengths == NULL || indices == NULL || capacity < max_paths) {
+        return -1;
+    }
+    /* Keep recursion depth and temporary buffers bounded even when callers
+       use the C API directly instead of the validated Python wrapper. */
+    if (surface_count > 65536 || max_depth > 64 || max_paths > 8192) {
         return -1;
     }
     EnumContext context;

@@ -578,7 +578,15 @@ def _directivity_gain(props, forward, direction):
     return value * value * (3.0 - 2.0 * value)
 
 
-def _channel_basis(direction, listener_forward, listener_right, listener_up, channels, band):
+def _channel_basis(
+    direction,
+    listener_forward,
+    listener_right,
+    listener_up,
+    channels,
+    band,
+    speed_of_sound=343.0,
+):
     from .renderer import _spatial_channel_response
 
     return _spatial_channel_response(
@@ -588,6 +596,7 @@ def _channel_basis(direction, listener_forward, listener_right, listener_up, cha
         listener_up,
         channels,
         band,
+        speed_of_sound=speed_of_sound,
     )
 
 
@@ -733,6 +742,7 @@ def render_wave_speaker(
             listener_up,
             channels,
             band,
+            speed_of_sound=c,
         )
         if channel_delays is None:
             channel_delays = np.zeros(channels, dtype=np.float64)

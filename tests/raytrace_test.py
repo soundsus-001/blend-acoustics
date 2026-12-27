@@ -3,6 +3,7 @@
 import math
 import os
 import sys
+import threading
 import time
 import wave as wavfile
 from types import SimpleNamespace
@@ -600,6 +601,192 @@ def _check_normalization_alignment():
     assert bpy.ops.blend_acoustics.stop() == {"FINISHED"}
 
 
+def _check_bvh_hardening_and_gpu():
+    from blend_acoustics import gpu_accel
+
+    good = _quad(
+        [(0, -2, -2), (0, 2, -2), (0, 2, 2), (0, -2, 2)],
+        absorption=(0.1, 0.1, 0.1), scattering=0.0, transmission=0.0,
+    )
+    malformed = [
+        renderer.Surface(
+            np.full((3, 3), np.nan),
+            np.array([1.0, 0.0, 0.0]),
+            1.0,
+            np.array([0.1, 0.1, 0.1]),
+            0.0,
+            0.0,
+        ),
+        renderer.Surface(
+            np.array([[0.0, 2.0, -2.0], [0.0, 2.0, 2.0], [0.0, 4.0, 2.0]]),
+            np.array([np.inf, 0.0, 0.0]),
+            1.0,
+            np.array([0.1, 0.1, 0.1]),
+            0.0,
+            0.0,
+        ),
+        renderer.Surface(
+            np.zeros((3, 3)),
+            np.array([1.0, 0.0, 0.0]),
+            0.0,
+            np.array([0.1, 0.1, 0.1]),
+            0.0,
+            0.0,
+        ),
+        renderer.Surface(
+            np.array([[0.0, -2.0, -2.0], [0.0, 2.0, -2.0], [0.0, 2.0, 2.0]]),
+            np.array([1.0, 0.0, 0.0]),
+            1.0,
+            np.array([np.nan, 0.1, 0.1]),
+            0.0,
+            0.0,
+        ),
+        renderer.Surface(
+            np.array([[0.0, -2.0, -2.0], [0.0, 2.0, -2.0], [0.0, 2.0, 2.0]]),
+            np.array([1.0, 0.0, 0.0]),
+            1.0,
+            np.array([0.1, 0.1, 0.1]),
+            float("inf"),
+            0.0,
+        ),
+    ]
+    surfaces = malformed + good
+    bvh = raytrace.RayTraceBVH(surfaces)
+    assert len(bvh.nodes) > 0
+    hit = bvh.ray_cast((-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), max_distance=5.0)
+    assert hit is not None and hit.index >= len(malformed)
+    assert hit.index < len(surfaces)
+    assert abs(hit.distance - 1.0) < 1.0e-8
+    assert bvh.ray_cast((np.nan, 0.0, 0.0), (1.0, 0.0, 0.0)) is None
+    assert bvh.ray_cast((-1.0, 0.0, 0.0), (0.0, 0.0, 0.0)) is None
+    assert bvh.ray_cast((-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), np.nan) is None
+    assert bvh.segment_transmission((np.nan, 0.0, 0.0), (1.0, 0.0, 0.0)) == (0.0, [])
+    amplitude, hits = bvh.segment_transmission(
+        (-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), float("inf")
+    )
+    assert amplitude == 0.0 and len(hits) == 1
+
+    # The GPU triangle stream must not expose triangles the CPU BVH skipped.
+    triangles = bvh.gpu_triangles()
+    assert triangles is not None and triangles.shape == (len(surfaces), 3, 3)
+    assert np.all(triangles[: len(malformed)] == 0.0)
+    assert np.allclose(triangles[len(malformed)], good[0].vertices)
+
+    origins = np.array([[-1.0, 0.0, 0.0]] * 4)
+    directions = np.array([[1.0, 0.0, 0.0]] * 4)
+    maximum = np.full(4, 5.0)
+    ignored = np.full(4, -1, dtype=np.int64)
+    gpu_result = gpu_accel.ray_cast_batch(
+        origins, directions, maximum, ignored, triangles
+    )
+    if gpu_result is not None:
+        distances, indices = gpu_result
+        assert np.all(indices >= len(malformed))
+        assert np.all(np.abs(distances - 1.0) < 1.0e-5)
+    assert gpu_accel.ray_cast_batch(
+        origins, directions, maximum, ignored, triangles[:0]
+    ) is None
+    assert gpu_accel.ray_cast_batch(
+        origins, np.full_like(directions, np.nan), maximum, ignored, triangles
+    ) is None
+    worker_result = {}
+
+    def worker():
+        worker_result["value"] = gpu_accel.ray_cast_batch(
+            origins, directions, maximum, ignored, triangles
+        )
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert worker_result["value"] is None
+
+    # A GPU broad-phase hit must agree with the CPU BVH on a simple surface.
+    if gpu_result is not None:
+        fixed = [[1.0, 0.0, 0.0]] * 4
+        original_sampler = raytrace._sample_directions
+        raytrace._sample_directions = lambda *_args, **_kwargs: [
+            np.asarray(value, dtype=np.float64).copy() for value in fixed
+        ]
+        try:
+            obj = _speaker((-1.0, 0.0, 0.0))
+            cpu_rays = raytrace._trace_source_rays(
+                bvh, obj, 4, 1, 100.0, 17, use_gpu=False
+            )
+            gpu_rays = raytrace._trace_source_rays(
+                bvh, obj, 4, 1, 100.0, 17, use_gpu=True
+            )
+        finally:
+            raytrace._sample_directions = original_sampler
+        assert len(cpu_rays) == len(gpu_rays) == 4
+        for cpu_ray, gpu_ray in zip(cpu_rays, gpu_rays):
+            assert len(cpu_ray.hits) == len(gpu_ray.hits) == 1
+            assert cpu_ray.hits[0].surface_index == gpu_ray.hits[0].surface_index
+            assert abs(
+                cpu_ray.hits[0].travel_distance - gpu_ray.hits[0].travel_distance
+            ) < 1.0e-8
+
+    # Invalid limits must return empty/bounded results instead of allocating.
+    obj = _speaker((-1.0, 0.0, 0.0))
+    assert raytrace._trace_source_rays(bvh, obj, 0, 1, 100.0, 17) == []
+    assert raytrace._trace_source_rays(bvh, obj, 4, 0, 100.0, 17) == []
+    assert raytrace._trace_source_rays(bvh, obj, 4, 1, np.inf, 17) == []
+    assert renderer._bounded_reflection_request(
+        10**9, 10**9, 10**9
+    ) == (
+        renderer._MAX_REFLECTION_SURFACES,
+        renderer._MAX_REFLECTION_DEPTH,
+        renderer._MAX_REFLECTION_PATHS,
+    )
+    assert renderer._reflection_sequences(-4, 4, 8) == []
+    assert renderer._reflection_sequences(4, 0, 8) == []
+    assert renderer._reflection_sequences(4, 4, 0) == []
+
+    # A failed BVH construction or trace must leave the cache recoverable.
+    original_bvh = raytrace.RayTraceBVH
+    state = {"fail": True}
+
+    class FlakyBVH(original_bvh):
+        def __init__(self, *args, **kwargs):
+            if state["fail"]:
+                raise RuntimeError("simulated BVH failure")
+            super().__init__(*args, **kwargs)
+
+    raytrace.RayTraceBVH = FlakyBVH
+    try:
+        cache = raytrace.RayTraceCache()
+        empty_world = cache.get_world(good)
+        assert empty_world.nodes == []
+        state["fail"] = False
+        repaired = cache.get_world(good)
+        assert repaired.nodes
+        assert repaired.ray_cast((-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), 5.0) is not None
+    finally:
+        raytrace.RayTraceBVH = original_bvh
+
+    original_trace = raytrace._trace_source_rays
+    trace_calls = []
+
+    def flaky_trace(*args, **kwargs):
+        trace_calls.append(1)
+        if len(trace_calls) == 1:
+            raise RuntimeError("simulated trace failure")
+        return original_trace(*args, **kwargs)
+
+    raytrace._trace_source_rays = flaky_trace
+    try:
+        cache = raytrace.RayTraceCache()
+        obj = _speaker((-1.0, 0.0, 0.0))
+        assert cache.get_rays(obj, good, 4, 1, 100.0, 17, use_gpu=False) == []
+        assert len(trace_calls) == 1
+        cache.get_rays(obj, good, 4, 1, 100.0, 17, use_gpu=False)
+        assert len(trace_calls) == 2
+        cache.get_rays(obj, good, 4, 1, 100.0, 17, use_gpu=False)
+        assert len(trace_calls) == 2
+    finally:
+        raytrace._trace_source_rays = original_trace
+
+
 def _check_offline_preview_integration():
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -668,6 +855,7 @@ def main():
         _check_edge_cases()
         _check_cache_keys_speed_and_noise()
         _check_normalization_alignment()
+        _check_bvh_hardening_and_gpu()
         _check_offline_preview_integration()
         print("RAYTRACE BVH, ECHOGRAM, CACHE, AND RENDER TEST PASSED")
     finally:

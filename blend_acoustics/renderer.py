@@ -124,11 +124,17 @@ def _scene_surfaces(scene, max_surfaces):
                 points = np.array(
                     [tuple(world_vertices[index]) for index in indices], dtype=np.float64
                 )
+                if not np.all(np.isfinite(points)):
+                    continue
                 cross = np.cross(points[1] - points[0], points[2] - points[0])
+                if not np.all(np.isfinite(cross)):
+                    continue
                 area = 0.5 * float(np.linalg.norm(cross))
-                if area <= 1.0e-10:
+                if not math.isfinite(area) or area <= 1.0e-10:
                     continue
                 normal = cross / np.linalg.norm(cross)
+                if not np.all(np.isfinite(normal)):
+                    continue
                 material = None
                 material_index = triangle.material_index
                 if 0 <= material_index < len(original_slots):
@@ -400,8 +406,30 @@ def _reverb_is_enclosed(source_position, listener_position, surfaces, bounds):
     return _enclosure_factor(source_position, listener_position, surfaces, bounds) > 0.0
 
 
+_MAX_REFLECTION_SURFACES = 65536
+_MAX_REFLECTION_DEPTH = 64
+_MAX_REFLECTION_PATHS = 8192
+
+
+def _bounded_reflection_request(surface_count, max_depth, max_paths):
+    """Clamp reflection enumeration inputs to bounded, non-negative values."""
+    try:
+        surface_count = int(surface_count)
+        max_depth = int(max_depth)
+        max_paths = int(max_paths)
+    except (TypeError, ValueError, OverflowError):
+        return 0, 0, 0
+    surface_count = max(0, min(_MAX_REFLECTION_SURFACES, surface_count))
+    max_depth = max(0, min(_MAX_REFLECTION_DEPTH, max_depth))
+    max_paths = max(0, min(_MAX_REFLECTION_PATHS, max_paths))
+    return surface_count, max_depth, max_paths
+
+
 def _reflection_sequences_python(surface_count, max_depth, max_paths, seed=17):
-    if surface_count == 0 or max_depth <= 0:
+    surface_count, max_depth, max_paths = _bounded_reflection_request(
+        surface_count, max_depth, max_paths
+    )
+    if surface_count == 0 or max_depth <= 0 or max_paths <= 0:
         return []
     rng = np.random.default_rng(seed)
     if surface_count > max_paths:
@@ -508,31 +536,49 @@ def _native_library():
 
 
 def _native_reflection_sequences(surface_count, max_depth, max_paths, seed):
-    library = _native_library()
-    if library is None or max_depth <= 0 or max_paths <= 0:
-        return None
-    lengths = (ctypes.c_int * max_paths)()
-    indices = (ctypes.c_int * (max_paths * max_depth))()
-    count = library.ba_reflection_sequences(
-        int(surface_count),
-        int(max_depth),
-        int(max_paths),
-        int(seed) & 0xFFFFFFFFFFFFFFFF,
-        lengths,
-        indices,
-        int(max_paths),
+    surface_count, max_depth, max_paths = _bounded_reflection_request(
+        surface_count, max_depth, max_paths
     )
-    if count < 0:
+    if surface_count <= 0 or max_depth <= 0 or max_paths <= 0:
+        return None
+    library = _native_library()
+    if library is None:
+        return None
+    try:
+        lengths = (ctypes.c_int * max_paths)()
+        indices = (ctypes.c_int * (max_paths * max_depth))()
+        count = library.ba_reflection_sequences(
+            int(surface_count),
+            int(max_depth),
+            int(max_paths),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            lengths,
+            indices,
+            int(max_paths),
+        )
+    except (OSError, ValueError, OverflowError, MemoryError):
+        return None
+    if count < 0 or count > max_paths:
         return None
     sequences = []
     for index in range(count):
         depth = int(lengths[index])
+        if depth < 0 or depth > max_depth:
+            return None
         start = index * max_depth
-        sequences.append(tuple(int(value) for value in indices[start : start + depth]))
+        sequence = tuple(int(value) for value in indices[start : start + depth])
+        if any(value < 0 or value >= surface_count for value in sequence):
+            return None
+        sequences.append(sequence)
     return sequences
 
 
 def _reflection_sequences(surface_count, max_depth, max_paths, seed=17):
+    surface_count, max_depth, max_paths = _bounded_reflection_request(
+        surface_count, max_depth, max_paths
+    )
+    if surface_count <= 0 or max_depth <= 0 or max_paths <= 0:
+        return []
     native = _native_reflection_sequences(surface_count, max_depth, max_paths, seed)
     if native is not None:
         return native
@@ -1186,40 +1232,69 @@ def _surround_gains(direction, forward, right, up, channels, band):
     return gains
 
 
-def _spatial_channel_response(direction, forward, right, up, channels, band):
-    """Return approximate head-related gains and per-ear delays.
+# Adult human head size used by the stereo binaural approximation. The ears
+# sit on opposite sides of a spherical head 17.5 cm apart (8.75 cm radius from
+# the head centre).  The three band centres match the renderer's low/mid/high
+# split; the spherical-head shadow grows with frequency (ka), so low bass
+# reaches both ears almost equally while high frequencies are localized more
+# strongly.  This is a compact physical head model, not a full HRTF dataset.
+_EAR_DISTANCE_M = 0.175
+_HEAD_RADIUS_M = 0.5 * _EAR_DISTANCE_M
+_HEAD_BAND_FREQUENCIES = np.array([500.0, 1500.0, 3000.0], dtype=np.float64)
+_HEAD_SHADOW_FACTOR = 0.70
+_MIN_FAR_EAR_RATIO = 0.08
 
-    Equal-power panning is useful for surround layouts, but stereo sound also
-    needs interaural time difference (ITD) and high-frequency head shadow to
-    avoid sounding like a simple arcade pan. These are deliberately small,
-    deterministic approximations; they are not presented as a full HRTF.
+
+def _head_far_ear_ratio(band, speed_of_sound=343.0):
+    """Return far-ear pressure ratio at maximum lateral incidence."""
+    band = max(0, min(len(_HEAD_BAND_FREQUENCIES) - 1, int(band)))
+    frequency = float(_HEAD_BAND_FREQUENCIES[band])
+    speed = max(float(speed_of_sound), 1.0e-6)
+    ka = 2.0 * math.pi * frequency * _HEAD_RADIUS_M / speed
+    ratio = 1.0 / math.sqrt(1.0 + (_HEAD_SHADOW_FACTOR * ka) ** 2)
+    return max(_MIN_FAR_EAR_RATIO, min(1.0, ratio))
+
+
+def _head_stereo_gains(lateral, band, speed_of_sound=343.0):
+    """Return constant-power left/right ear gains for *lateral* incidence."""
+    lateral = np.clip(lateral, -1.0, 1.0)
+    far_ratio = _head_far_ear_ratio(band, speed_of_sound)
+    far_pressure = 1.0 - (1.0 - far_ratio) * np.abs(lateral)
+    left = np.where(lateral > 0.0, far_pressure, 1.0)
+    right = np.where(lateral < 0.0, far_pressure, 1.0)
+    norm = np.sqrt(left * left + right * right)
+    return left / norm, right / norm
+
+
+def _spatial_channel_response(
+    direction, forward, right, up, channels, band, speed_of_sound=343.0
+):
+    """Return spherical-head stereo gains and per-ear delays.
+
+    Surround layouts keep adjacent-speaker panning. Stereo output models the
+    listener as a realistic adult human head: ears 17.5 cm apart receive the
+    near ear first, with a Woodworth spherical-head interaural time difference
+    and frequency-dependent far-ear shadow. Unlike hard left/right panning,
+    low frequencies still reach both ears and the far ear is never silenced.
     """
     if channels > 2:
         return _surround_gains(direction, forward, right, up, channels, band), None
 
-    pan = _pan_for_direction(direction, right)
-    angle = (pan + 1.0) * math.pi / 4.0
-    gains = np.array([math.cos(angle), math.sin(angle)], dtype=np.float64)
-    direction = np.asarray(direction, dtype=np.float64)
-    length = float(np.linalg.norm(direction))
-    if length <= _EPSILON:
-        lateral = 0.0
-    else:
-        lateral = float(np.clip(np.dot(direction / length, right), -1.0, 1.0))
-
-    # A lateral source reaches the near ear first. The maximum ITD is about
-    # 0.66 ms for an adult human head; low frequencies retain both ears' energy.
-    itd = 0.00066 * lateral
+    lateral = _pan_for_direction(direction, right)
+    left, right_gain = _head_stereo_gains(lateral, band, speed_of_sound)
+    gains = np.array([float(left), float(right_gain)], dtype=np.float64)
+    speed = max(float(speed_of_sound), 1.0e-6)
+    # Woodworth-Schlosberg path difference around a spherical head:
+    # ITD = (a / c) * (theta + sin(theta)), theta = asin(lateral).
+    # It is signed; delay the far ear relative to the near ear.
+    itd = (_HEAD_RADIUS_M / speed) * (math.asin(lateral) + lateral)
     delays = np.array([max(0.0, itd), max(0.0, -itd)], dtype=np.float64)
-    shadow_strength = (0.0, 0.08, 0.35)[band]
-    if lateral > 0.0:
-        gains[0] *= 1.0 - shadow_strength * lateral
-    elif lateral < 0.0:
-        gains[1] *= 1.0 - shadow_strength * (-lateral)
     return gains, delays
 
 
-def _spatial_channel_responses(directions, forward, right, up, channels, band):
+def _spatial_channel_responses(
+    directions, forward, right, up, channels, band, speed_of_sound=343.0
+):
     """Vectorized :func:`_spatial_channel_response` for panorama pixels."""
     directions = np.asarray(directions, dtype=np.float64)
     count = len(directions)
@@ -1236,18 +1311,11 @@ def _spatial_channel_responses(directions, forward, right, up, channels, band):
     unit[valid] = directions[valid] / lengths[valid, None]
     right_vector = np.asarray(right, dtype=np.float64)
     lateral = np.where(valid, np.clip(unit @ right_vector, -1.0, 1.0), 0.0)
-    angle = (lateral + 1.0) * (math.pi / 4.0)
-    gains = np.stack((np.cos(angle), np.sin(angle)), axis=1)
-    itd = 0.00066 * lateral
+    left, right_gain = _head_stereo_gains(lateral, band, speed_of_sound)
+    gains = np.stack((left, right_gain), axis=1)
+    speed = max(float(speed_of_sound), 1.0e-6)
+    itd = (_HEAD_RADIUS_M / speed) * (np.arcsin(lateral) + lateral)
     delays = np.stack((np.maximum(0.0, itd), np.maximum(0.0, -itd)), axis=1)
-    shadow_strength = (0.0, 0.08, 0.35)[band]
-    if shadow_strength:
-        positive = lateral > 0.0
-        if np.any(positive):
-            gains[positive, 0] *= 1.0 - shadow_strength * lateral[positive]
-        negative = lateral < 0.0
-        if np.any(negative):
-            gains[negative, 1] *= 1.0 - shadow_strength * (-lateral[negative])
     return gains, delays
 
 
@@ -1839,6 +1907,7 @@ def _speaker_impulse_response(
             listener_up,
             channels,
             band,
+            speed_of_sound=speed_of_sound,
         )
         _add_impulse(
             impulse,
@@ -1860,6 +1929,7 @@ def _speaker_impulse_response(
                 listener_up,
                 channels,
                 band,
+                speed_of_sound=speed_of_sound,
             )
             _add_impulse(
                 impulse,

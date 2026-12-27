@@ -396,8 +396,8 @@ class BlendAcousticsSceneProperties(PropertyGroup):
     )
     realtime_loop: BoolProperty(name="Loop real-time preview", default=True)
     realtime_gpu: BoolProperty(
-        name="GPU real-time acceleration",
-        description="Use Blender GPU compute for real-time reverb tail generation when available; falls back to CPU",
+        name="GPU acceleration",
+        description="Use Blender GPU compute for reverb tail noise and RAYTRACE source-ray intersection when available; falls back to CPU",
         default=True,
     )
     use_viewport_listener: BoolProperty(

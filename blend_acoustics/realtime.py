@@ -1053,6 +1053,36 @@ class RealtimePreview:
                         seed=self._speaker_seeds.get(pointer, 17),
                     )
                     self._normalization_peaks[cache_key] = normalization_peak
+            if (
+                backend == "RAYTRACE"
+                and raytrace_cache is not None
+                and getattr(snapshot_settings, "realtime_gpu", False)
+            ):
+                # Blender's GPU compute context is main-thread-only.  Trace the
+                # listener-independent source-ray batch here with GPU compute
+                # so the background worker reuses the immutable cached rays.
+                try:
+                    from .raytrace import warm_source_rays
+
+                    warm_source_rays(
+                        raytrace_cache,
+                        snapshot_obj,
+                        self.surfaces,
+                        self.bounds,
+                        snapshot_settings,
+                        self.rate,
+                        length,
+                        speed,
+                        seed=self._speaker_seeds.get(pointer, 17),
+                        ray_count=getattr(
+                            snapshot_settings, "realtime_raytrace_rays", 64
+                        ),
+                        bounces=getattr(
+                            snapshot_settings, "realtime_raytrace_bounces", 3
+                        ),
+                    )
+                except Exception:
+                    pass
             jobs.append(
                 {
                     "obj": snapshot_obj,
