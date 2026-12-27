@@ -1,5 +1,6 @@
 """Focused regressions for the independent BVH RAYTRACE backend."""
 
+import itertools
 import math
 import os
 import sys
@@ -601,6 +602,150 @@ def _check_normalization_alignment():
     assert bpy.ops.blend_acoustics.stop() == {"FINISHED"}
 
 
+def _check_beam_reflection_tree():
+    surfaces = _room_surfaces()
+    source = np.array([0.3, -2.0, 0.2])
+    listener = np.array([1.7, 1.4, 0.9])
+    bvh = raytrace.RayTraceBVH(surfaces)
+    beams = raytrace._trace_reflection_beams(
+        source, surfaces, bvh, 2, 512, 17
+    )
+    assert beams, "beam reflection tree was empty"
+    sequences = {beam.sequence for beam in beams}
+    assert len(sequences) == len(beams)
+    assert any(len(sequence) == 2 for sequence in sequences)
+    for beam in beams:
+        assert beam.sequence
+        assert np.all(np.isfinite(beam.apex))
+        assert np.all(np.isfinite(beam.polygon))
+        assert 3 <= len(beam.polygon) <= raytrace._MAX_BEAM_POLYGON_VERTICES
+        assert beam.planes
+        assert np.all(np.isfinite(np.asarray(beam.planes)))
+        plane_normal = surfaces[beam.sequence[-1]].normal
+        offsets = beam.polygon @ plane_normal
+        assert np.max(np.abs(offsets - offsets[0])) < 1.0e-6
+
+    # Every validated image path in a two-bounce cube must be represented by
+    # a beam cone containing the listener.  The beam tree is a strict subset
+    # of the full sequence product and rejects non-geometric branches early.
+    brute = set()
+    for depth in (1, 2):
+        for sequence in itertools.product(
+            range(len(surfaces)), repeat=depth
+        ):
+            if any(
+                sequence[index] == sequence[index + 1]
+                for index in range(depth - 1)
+            ):
+                continue
+            path = renderer._evaluate_image_path(
+                source, listener, sequence, surfaces, allow_transmission=True
+            )
+            if path is not None:
+                brute.add(sequence)
+    assert brute
+    selected = set()
+    for beam in beams:
+        if raytrace._point_in_beam(beam.apex, beam.planes, listener):
+            path = renderer._evaluate_image_path(
+                source, listener, beam.sequence, surfaces,
+                allow_transmission=True,
+            )
+            if path is not None:
+                selected.add(beam.sequence)
+    assert brute <= selected, brute - selected
+    assert len(beams) < sum(
+        1
+        for depth in (1, 2)
+        for sequence in itertools.product(
+            range(len(surfaces)), repeat=depth
+        )
+        if not any(
+            sequence[index] == sequence[index + 1]
+            for index in range(depth - 1)
+        )
+    )
+
+    # Malformed surfaces must never enter a reflection sequence, and the
+    # work budget bounds node count.
+    malformed = renderer.Surface(
+        np.full((3, 3), np.nan),
+        np.array([1.0, 0.0, 0.0]),
+        1.0,
+        np.array([0.1, 0.1, 0.1]),
+        0.1,
+        0.0,
+    )
+    mixed = [malformed] + surfaces
+    mixed_bvh = raytrace.RayTraceBVH(mixed)
+    mixed_beams = raytrace._trace_reflection_beams(
+        source, mixed, mixed_bvh, 2, 64, 17
+    )
+    assert len(mixed_beams) <= 64
+    assert all(0 not in beam.sequence for beam in mixed_beams)
+    assert raytrace._trace_reflection_beams(
+        source, surfaces, bvh, 0, 512, 17
+    ) == ()
+    assert raytrace._trace_reflection_beams(
+        source, surfaces, bvh, 2, 0, 17
+    ) == ()
+
+    # The cached solution tree is reused across listener-only renders, but
+    # invalidated by world geometry/material or reflection-setting changes.
+    cache = raytrace.RayTraceCache()
+    obj = _speaker(tuple(source))
+    settings = _settings(
+        max_reflections=2, max_reflection_paths=512, diffuse_reverb=False
+    )
+    original_trace = raytrace._trace_reflection_beams
+    calls = []
+
+    def counting_trace(*args, **kwargs):
+        calls.append(args)
+        return original_trace(*args, **kwargs)
+
+    raytrace._trace_reflection_beams = counting_trace
+    try:
+        arrivals_a = raytrace._arrivals(
+            obj, listener, surfaces, settings, cache.get_world(surfaces),
+            cache=cache,
+        )
+        assert len(calls) == 1
+        assert len(arrivals_a) > 1
+        raytrace._arrivals(
+            obj, np.array([-2.0, 1.5, -1.0]), surfaces, settings,
+            cache.get_world(surfaces), cache=cache,
+        )
+        assert len(calls) == 1, "listener-only update rebuilt reflection tree"
+        raytrace._arrivals(
+            _speaker((0.4, -2.0, 0.2)), listener, surfaces, settings,
+            cache.get_world(surfaces), cache=cache,
+        )
+        assert len(calls) == 2, "source move reused stale reflection tree"
+
+        changed = []
+        for index, surface in enumerate(surfaces):
+            absorption = surface.absorption.copy()
+            if index == 0:
+                absorption[:] = 0.8
+            changed.append(
+                renderer.Surface(
+                    surface.vertices.copy(), surface.normal.copy(),
+                    surface.area, absorption, surface.scattering,
+                    surface.transmission,
+                )
+            )
+        raytrace._arrivals(
+            obj, listener, changed, settings, cache.get_world(changed),
+            cache=cache,
+        )
+        assert len(calls) == 3, "material edit reused stale reflection tree"
+        cache.get_reflections(obj, changed, 1, 512, bvh=cache.get_world(changed))
+        assert len(calls) == 4, "reflection depth edit reused stale tree"
+    finally:
+        raytrace._trace_reflection_beams = original_trace
+
+
 def _check_bvh_hardening_and_gpu():
     from blend_acoustics import gpu_accel
 
@@ -855,6 +1000,7 @@ def main():
         _check_edge_cases()
         _check_cache_keys_speed_and_noise()
         _check_normalization_alignment()
+        _check_beam_reflection_tree()
         _check_bvh_hardening_and_gpu()
         _check_offline_preview_integration()
         print("RAYTRACE BVH, ECHOGRAM, CACHE, AND RENDER TEST PASSED")

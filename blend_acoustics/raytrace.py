@@ -29,12 +29,13 @@ from .renderer import (
     _add_impulse,
     _air_factor,
     _band_masks,
+    _bounded_reflection_request,
     _diffraction_paths,
     _directivity,
     _enclosure_factor,
     _evaluate_image_path,
     _fft_convolve,
-    _reflection_sequences,
+    _reflect_point,
     _speaker_forward,
     _speaker_gain_and_distance_floor,
     _spatial_channel_response,
@@ -48,6 +49,8 @@ _MAX_BVH_TRIANGLES = 65536
 _MAX_TRACE_RAYS = 8192
 _MAX_TRACE_BOUNCES = 64
 _MAX_TRANSMISSION_EVENTS = 128
+_MAX_BEAM_POLYGON_VERTICES = 32
+_BEAM_EPSILON = 1.0e-8
 
 
 def _finite_vertices(value):
@@ -469,6 +472,322 @@ class RayTraceBVH:
         return 0.0, hits
 
 
+@dataclass(frozen=True)
+class _BeamNode:
+    """One listener-independent convex reflection solution.
+
+    ``apex`` is the image source after reflecting across ``sequence`` and
+    ``polygon`` is the convex patch on the final surface clipped by the parent
+    beam.  ``planes`` are normalized side-plane normals bounding the outgoing
+    cone from ``apex`` through that patch.
+    """
+
+    apex: np.ndarray
+    sequence: tuple[int, ...]
+    polygon: np.ndarray
+    planes: tuple[np.ndarray, ...]
+
+
+def _clean_beam_polygon(points):
+    if len(points) < 3:
+        return None
+    cleaned = []
+    for point in points:
+        point = np.asarray(point, dtype=np.float64)
+        if not np.all(np.isfinite(point)):
+            return None
+        if not cleaned or float(np.linalg.norm(point - cleaned[-1])) > 1.0e-7:
+            cleaned.append(point)
+    if len(cleaned) > 1 and float(np.linalg.norm(cleaned[0] - cleaned[-1])) <= 1.0e-7:
+        cleaned.pop()
+    if len(cleaned) < 3:
+        return None
+    # Remove nearly collinear intermediate vertices produced by clipping.
+    simplified = []
+    count = len(cleaned)
+    for index in range(count):
+        previous = cleaned[(index - 1) % count]
+        current = cleaned[index]
+        following = cleaned[(index + 1) % count]
+        first = current - previous
+        second = following - current
+        cross = np.cross(first, second)
+        scale = max(
+            float(np.linalg.norm(first) * np.linalg.norm(second)), 1.0e-12
+        )
+        if float(np.linalg.norm(cross)) <= 1.0e-8 * scale:
+            cosine = float(np.dot(first, second)) / scale
+            if cosine >= 0.0:
+                continue
+        simplified.append(current)
+    if len(simplified) < 3 or len(simplified) > _MAX_BEAM_POLYGON_VERTICES:
+        return None
+    polygon = np.asarray(simplified, dtype=np.float64)
+    # Triangle-fan area magnitude rejects collapsed or wrap-around polygons.
+    area = 0.0
+    origin = polygon[0]
+    for index in range(1, len(polygon) - 1):
+        area += float(
+            np.linalg.norm(
+                np.cross(
+                    polygon[index] - origin,
+                    polygon[index + 1] - origin,
+                )
+            )
+        )
+    if not math.isfinite(area) or area <= 1.0e-12:
+        return None
+    return polygon
+
+
+def _beam_planes(apex, polygon):
+    """Build inward side-plane normals for a convex beam cone."""
+    apex = np.asarray(apex, dtype=np.float64)
+    polygon = np.asarray(polygon, dtype=np.float64)
+    if not (np.all(np.isfinite(apex)) and np.all(np.isfinite(polygon))):
+        return None
+    centroid = polygon.mean(axis=0)
+    if float(np.linalg.norm(centroid - apex)) <= 1.0e-9:
+        return None
+    planes = []
+    count = len(polygon)
+    for index in range(count):
+        start = polygon[index]
+        end = polygon[(index + 1) % count]
+        normal = np.cross(start - apex, end - apex)
+        length = float(np.linalg.norm(normal))
+        if length <= 1.0e-12:
+            return None
+        normal = normal / length
+        if float(np.dot(normal, centroid - apex)) < 0.0:
+            normal = -normal
+        if float(np.dot(normal, centroid - apex)) <= 1.0e-10:
+            return None
+        if any(float(np.dot(normal, existing)) >= 1.0 - 1.0e-10 for existing in planes):
+            continue
+        planes.append(normal)
+    if not planes:
+        return None
+    return tuple(planes)
+
+
+def _clip_polygon_to_beam(points, apex, planes):
+    """Clip a convex polygon to the half-spaces n . (p - apex) >= 0."""
+    output = [np.asarray(point, dtype=np.float64) for point in points]
+    if len(output) < 3:
+        return None
+    for normal in planes:
+        if len(output) < 3:
+            return None
+        clipped = []
+        previous = output[-1]
+        previous_distance = float(np.dot(normal, previous - apex))
+        previous_inside = previous_distance >= -_BEAM_EPSILON
+        for current in output:
+            current_distance = float(np.dot(normal, current - apex))
+            current_inside = current_distance >= -_BEAM_EPSILON
+            if current_inside != previous_inside:
+                denominator = previous_distance - current_distance
+                if abs(denominator) > 1.0e-15:
+                    fraction = previous_distance / denominator
+                    fraction = max(0.0, min(1.0, fraction))
+                    clipped.append(previous + fraction * (current - previous))
+            if current_inside:
+                clipped.append(current)
+            previous = current
+            previous_distance = current_distance
+            previous_inside = current_inside
+        output = clipped
+    return _clean_beam_polygon(output)
+
+
+def _point_in_beam(apex, planes, point):
+    offset = np.asarray(point, dtype=np.float64) - np.asarray(apex, dtype=np.float64)
+    if not np.all(np.isfinite(offset)):
+        return False
+    tolerance = 1.0e-7 * max(1.0, float(np.linalg.norm(offset)))
+    for normal in planes:
+        if float(np.dot(normal, offset)) < -tolerance:
+            return False
+    return True
+
+
+def _surface_reflects_energy(surface):
+    try:
+        absorption = np.asarray(surface.absorption, dtype=np.float64)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    if absorption.shape != (3,) or not np.all(np.isfinite(absorption)):
+        return False
+    try:
+        transmission = float(surface.transmission)
+        scattering = float(surface.scattering)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    if not (math.isfinite(transmission) and math.isfinite(scattering)):
+        return False
+    energy = np.clip(1.0 - absorption - transmission, 0.0, 1.0)
+    return bool(np.any(energy > 0.0))
+
+
+def _trace_reflection_beams(
+    source,
+    surfaces,
+    bvh,
+    max_depth,
+    max_paths,
+    seed=17,
+):
+    """Trace a bounded tree of convex reflection beams from ``source``.
+
+    This is an original beam-clipped image-source solver.  Unlike sampling a
+    fixed list of surface sequences, each child polygon is clipped to the
+    parent beam cone, so the cached tree contains only geometrically reachable
+    reflection branches.  Listener updates can reuse the tree and validate
+    only beams that contain the new receiver.
+    """
+    surface_count, max_depth, max_paths = _bounded_reflection_request(
+        len(surfaces), max_depth, max_paths
+    )
+    if surface_count == 0 or max_depth <= 0 or max_paths <= 0:
+        return ()
+    # Use the sanitized BVH index list when available so non-finite or
+    # degenerate triangles never enter a reflection sequence.
+    valid_indices = tuple(
+        int(index)
+        for index in getattr(bvh, "_valid_indices", ())
+        if 0 <= int(index) < surface_count
+        and _surface_reflects_energy(surfaces[int(index)])
+    )
+    if not valid_indices:
+        return ()
+    source = np.asarray(source, dtype=np.float64)
+    if not np.all(np.isfinite(source)):
+        return ()
+
+    rng = np.random.default_rng(int(seed))
+    root_candidates = list(valid_indices)
+    if len(root_candidates) > max_paths:
+        chosen = rng.choice(len(root_candidates), max_paths, replace=False)
+        root_candidates = [root_candidates[int(index)] for index in chosen]
+
+    nodes = []
+    frontier = []
+    for index in root_candidates:
+        if len(nodes) >= max_paths:
+            break
+        surface = surfaces[index]
+        polygon = _clean_beam_polygon(surface.vertices)
+        if polygon is None:
+            continue
+        apex = _reflect_point(source, surface)
+        planes = _beam_planes(apex, polygon)
+        if planes is None:
+            continue
+        node = _BeamNode(
+            np.asarray(apex, dtype=np.float64),
+            (index,),
+            polygon,
+            planes,
+        )
+        nodes.append(node)
+        frontier.append(node)
+
+    depth = 1
+    while frontier and depth < max_depth and len(nodes) < max_paths:
+        next_frontier = []
+        for parent in frontier:
+            if len(nodes) >= max_paths:
+                break
+            last_surface = surfaces[parent.sequence[-1]]
+            last_plane_offset = float(
+                np.dot(last_surface.normal, last_surface.vertices[0])
+            )
+            parent_side = float(
+                np.dot(last_surface.normal, parent.apex)
+            ) - last_plane_offset
+            for index in valid_indices:
+                if len(nodes) >= max_paths:
+                    break
+                if index == parent.sequence[-1]:
+                    continue
+                surface = surfaces[index]
+                # A coplanar adjacent triangle is the same acoustic plane; a
+                # zero-length double reflection on it is degenerate.
+                if (
+                    abs(float(np.dot(last_surface.normal, surface.normal)))
+                    >= 1.0 - 1.0e-6
+                    and abs(
+                        float(
+                            np.dot(
+                                last_surface.normal,
+                                surface.vertices[0] - last_surface.vertices[0],
+                            )
+                        )
+                    )
+                    <= 1.0e-5
+                ):
+                    continue
+                polygon = _clip_polygon_to_beam(
+                    surface.vertices, parent.apex, parent.planes
+                )
+                if polygon is None:
+                    continue
+                # The next reflection must lie on the physical outgoing side
+                # of the previous mirror plane, opposite the image source.
+                distances = (
+                    polygon @ last_surface.normal
+                ) - last_plane_offset
+                tolerance = 1.0e-6
+                if parent_side > 0.0:
+                    if float(np.max(distances)) > tolerance:
+                        continue
+                elif parent_side < 0.0:
+                    if float(np.min(distances)) < -tolerance:
+                        continue
+                else:
+                    continue
+                apex = _reflect_point(parent.apex, surface)
+                if not np.all(np.isfinite(apex)):
+                    continue
+                planes = _beam_planes(apex, polygon)
+                if planes is None:
+                    continue
+                node = _BeamNode(
+                    np.asarray(apex, dtype=np.float64),
+                    parent.sequence + (index,),
+                    polygon,
+                    planes,
+                )
+                nodes.append(node)
+                next_frontier.append(node)
+        frontier = next_frontier
+        depth += 1
+    return tuple(nodes)
+
+
+def _reflection_tree_for(
+    cache,
+    obj,
+    surfaces,
+    bvh,
+    settings,
+    seed=17,
+):
+    max_depth = getattr(settings, "max_reflections", 2)
+    max_paths = getattr(settings, "max_reflection_paths", 512)
+    if max_depth <= 0 or max_paths <= 0 or not surfaces:
+        return ()
+    if cache is None:
+        source = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
+        return _trace_reflection_beams(
+            source, surfaces, bvh, max_depth, max_paths, seed
+        )
+    return cache.get_reflections(
+        obj, surfaces, max_depth, max_paths, seed=seed, bvh=bvh
+    )
+
+
 def _random_unit(rng):
     z = float(rng.uniform(-1.0, 1.0))
     phi = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -788,6 +1107,7 @@ class RayTraceCache:
         self._world_signature = None
         self._world = None
         self._rays = {}
+        self._reflections = {}
 
     def get_world(self, surfaces):
         with self._lock:
@@ -814,10 +1134,12 @@ class RayTraceCache:
                         fallback._valid_indices = ()
                     self._world = fallback
                     self._rays.clear()
+                    self._reflections.clear()
                     return self._world
                 self._world_signature = signature
                 self._world = world
                 self._rays.clear()
+                self._reflections.clear()
             return self._world
 
     def get_rays(
@@ -863,6 +1185,53 @@ class RayTraceCache:
                 self._rays.clear()
             self._rays[key] = traced
             return traced
+
+    def get_reflections(
+        self, obj, surfaces, max_depth, max_paths, seed=17, bvh=None
+    ):
+        """Return a cached listener-independent beam reflection tree."""
+        with self._lock:
+            world = self.get_world(surfaces)
+            if bvh is None:
+                bvh = world
+            _, depth, paths = _bounded_reflection_request(
+                len(surfaces), max_depth, max_paths
+            )
+            if depth <= 0 or paths <= 0:
+                return ()
+            try:
+                source = tuple(
+                    float(value) for value in obj.matrix_world.translation
+                )
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return ()
+            if not all(math.isfinite(value) for value in source):
+                return ()
+            key = (
+                self._world_signature,
+                source,
+                depth,
+                paths,
+                int(seed),
+            )
+            cached = self._reflections.get(key)
+            if cached is not None:
+                return cached
+            try:
+                nodes = _trace_reflection_beams(
+                    np.asarray(source, dtype=np.float64),
+                    surfaces,
+                    bvh,
+                    depth,
+                    paths,
+                    seed,
+                )
+            except Exception:
+                return ()
+            if len(self._reflections) >= 32:
+                self._reflections.clear()
+            self._reflections[key] = nodes
+            return nodes
 
 
 def warm_source_rays(
@@ -1019,8 +1388,8 @@ def _path_amplitudes(
     )
 
 
-def _arrivals(obj, listener_position, surfaces, settings, bvh):
-    """Return direct, validated early, and localized edge arrivals."""
+def _arrivals(obj, listener_position, surfaces, settings, bvh, cache=None):
+    """Return direct, beam-validated early, and localized edge arrivals."""
     source = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
     listener = np.asarray(listener_position, dtype=np.float64)
     direct, direct_transmission, distance, direction = _direct_response(
@@ -1028,13 +1397,11 @@ def _arrivals(obj, listener_position, surfaces, settings, bvh):
     )
     result = [(distance, direct, direction)]
 
-    sequences = _reflection_sequences(
-        len(surfaces),
-        getattr(settings, "max_reflections", 2),
-        getattr(settings, "max_reflection_paths", 512),
-        seed=17,
-    )
-    for sequence in sequences:
+    beams = _reflection_tree_for(cache, obj, surfaces, bvh, settings, seed=17)
+    for beam in beams:
+        if not _point_in_beam(beam.apex, beam.planes, listener):
+            continue
+        sequence = beam.sequence
         path = _evaluate_image_path(
             source, listener, sequence, surfaces, allow_transmission=True
         )
@@ -1456,7 +1823,9 @@ def render_raytrace_speaker(
     impulses = [
         np.zeros((length, channels), dtype=np.float64) for _ in range(3)
     ]
-    arrivals = _arrivals(obj, listener_position, surfaces, settings, bvh)
+    arrivals = _arrivals(
+        obj, listener_position, surfaces, settings, bvh, cache=cache
+    )
     for distance, amplitudes, arrival_direction in arrivals:
         channel_gains, channel_delays = _spatial_channel_response(
             arrival_direction,
