@@ -853,6 +853,28 @@ def _speaker_source_sound(obj):
     return props.source_sound
 
 
+def _speaker_seed_map(scene):
+    """Return stable seeds in scene speaker order for offline and preview.
+
+    Native speakers remain in the order even when their acoustic emitter is
+    disabled.  Add-on speakers that are enabled or have a source are included
+    as well.  Thus disabling one speaker does not renumber the others, and the
+    offline renderer and a fresh preview assign identical random sequences.
+    """
+    ordered = []
+    for obj in scene.objects:
+        props = getattr(obj, "blend_acoustics_emitter", None)
+        if obj.type == "SPEAKER" or (
+            props is not None
+            and (props.enabled or props.source_sound is not None)
+        ):
+            ordered.append(obj)
+    return {
+        obj.as_pointer(): 17 + speaker_index * 101
+        for speaker_index, obj in enumerate(ordered)
+    }
+
+
 def _source_file_paths(speakers):
     paths = set()
     for obj in speakers:
@@ -2026,6 +2048,7 @@ def render_scene(scene):
     ]
     if not speakers:
         raise ValueError("Add and enable at least one acoustic speaker")
+    speaker_seeds = _speaker_seed_map(scene)
 
     channels = audio_channel_count(settings)
     output = np.zeros((output_length, channels), dtype=np.float64)
@@ -2034,6 +2057,7 @@ def render_scene(scene):
     raytrace_cache = None
     for index, obj in enumerate(speakers):
         props = obj.blend_acoustics_emitter
+        seed = speaker_seeds.get(obj.as_pointer(), 17 + index * 101)
         source, warning = _load_source(_speaker_source_sound(obj), sample_rate)
         if warning:
             warnings.append(warning)
@@ -2054,7 +2078,7 @@ def render_scene(scene):
                 bounds=bounds,
                 sample_rate=sample_rate,
                 raytrace_cache=raytrace_cache,
-                seed=17 + index * 101,
+                seed=seed,
             )
         # Split the full source into bands before trimming, matching preview
         # band filtering for renders shorter than the source. Causal
@@ -2083,7 +2107,7 @@ def render_scene(scene):
                     sample_rate,
                     output_length,
                     speed_of_sound,
-                    seed=17 + index * 101,
+                    seed=seed,
                     raytrace_cache=raytrace_cache,
                     raytrace_rays=getattr(settings, "raytrace_rays", 256),
                     raytrace_bounces=getattr(settings, "raytrace_bounces", 4),
@@ -2103,7 +2127,7 @@ def render_scene(scene):
                     sample_rate,
                     output_length,
                     speed_of_sound,
-                    seed=17 + index * 101,
+                    seed=seed,
                     force_image_source=True,
                 )
         elif backend == "WAVE":
@@ -2123,7 +2147,7 @@ def render_scene(scene):
                     sample_rate,
                     output_length,
                     speed_of_sound,
-                    seed=17 + index * 101,
+                    seed=seed,
                     convolve_source=True,
                     max_cells=getattr(settings, "wave_max_cells", 65536),
                     # Offline WAVE retains the requested output duration.
@@ -2144,7 +2168,7 @@ def render_scene(scene):
                     sample_rate,
                     output_length,
                     speed_of_sound,
-                    seed=17 + index * 101,
+                    seed=seed,
                 )
         elif backend == "CYCLES":
             from .cycles import render_cycles_speaker
@@ -2164,7 +2188,7 @@ def render_scene(scene):
                     sample_rate,
                     output_length,
                     speed_of_sound,
-                    seed=17 + index * 101,
+                    seed=seed,
                 )
             except Exception as exc:
                 # Keep the add-on usable on Blender builds without a working
@@ -2183,7 +2207,7 @@ def render_scene(scene):
                     sample_rate,
                     output_length,
                     speed_of_sound,
-                    seed=17 + index * 101,
+                    seed=seed,
                 )
         else:
             output += _render_speaker(
@@ -2199,7 +2223,7 @@ def render_scene(scene):
                 sample_rate,
                 output_length,
                 speed_of_sound,
-                seed=17 + index * 101,
+                seed=seed,
             )
 
     if settings.normalize and normalization_peak > 1.0e-12:
@@ -2214,7 +2238,13 @@ def render_scene(scene):
         raw_path += ".wav"
         settings.output_path = raw_path
     path = os.path.abspath(bpy.path.abspath(raw_path))
-    source_paths = _source_file_paths(speakers)
+    source_paths = _source_file_paths(
+        [
+            obj
+            for obj in scene.objects
+            if hasattr(obj, "blend_acoustics_emitter")
+        ]
+    )
     if os.path.normcase(os.path.realpath(path)) in source_paths:
         # A WAV source can have the same extension and path as the destination.
         # Choose a separate render name instead of replacing the source file.

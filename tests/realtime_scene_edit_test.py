@@ -131,7 +131,7 @@ def main():
         assert state.active
 
         # Removing the last speakers must stop the preview cleanly through the
-        # timer error path instead of touching removed Blender objects.
+        # timer path instead of touching removed Blender objects.
         bpy.data.objects.remove(speaker2, do_unlink=True)
         bpy.data.objects.remove(speaker3, do_unlink=True)
         assert realtime._timer_callback() is None

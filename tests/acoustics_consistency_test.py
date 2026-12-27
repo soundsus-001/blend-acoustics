@@ -31,6 +31,23 @@ def _read_wav(path):
     return np.frombuffer(raw, dtype="<i2").reshape(-1, channels).astype(np.float64) / 32767.0
 
 
+def _settle_preview(state, timeout=30.0):
+    """Drain queued physics work before inspecting the audible graph."""
+    deadline = time.monotonic() + timeout
+    while (
+        state._deferred_rebuild is not None
+        or state._convolution_future is not None
+        or state._pending_convolution is not None
+    ):
+        if time.monotonic() > deadline:
+            raise AssertionError("preview worker did not settle")
+        state.update()
+        time.sleep(0.003)
+    state.update()
+    time.sleep(0.12)
+    state._update_convolution_fades()
+
+
 def _check_surround_and_render_match():
     _clear_objects()
     bpy.ops.blend_acoustics.add_listener()
@@ -147,14 +164,17 @@ def _check_listener_distance_and_air():
     speaker.location = (0.0, -200.0, 0.0)
     settings.air_absorption = False
     state.update()
+    _settle_preview(state)
     air_off = direct_handle.volume
     settings.air_absorption = True
     settings.air_absorption_strength = 1.0
     state.update()
+    _settle_preview(state)
     air_on = direct_handle.volume
     assert 0.0 < air_on < air_off
     settings.air_absorption_strength = 0.0
     state.update()
+    _settle_preview(state)
     assert abs(direct_handle.volume - air_off) < 1.0e-6
     assert not state.reverb_voices, "An open world must not create a diffuse tail"
     assert bpy.ops.blend_acoustics.stop() == {"FINISHED"}

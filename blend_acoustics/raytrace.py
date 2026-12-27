@@ -879,7 +879,23 @@ def _batch_ray_cast(bvh, states, active_indices, max_distance, gpu_triangles):
                     normal.copy(),
                     index,
                 )
-            return results
+        # A GPU broad-phase miss or an unresolved refinement must not turn a
+        # valid CPU hit into an empty ray.  Cast every unresolved entry through
+        # the exact CPU BVH path before returning the batch.
+        for position, state_index in enumerate(active_indices):
+            if results[position] is not None:
+                continue
+            state = states[state_index]
+            ignore = (
+                (state["ignored"],) if state["ignored"] is not None else ()
+            )
+            results[position] = bvh.ray_cast(
+                state["current"],
+                state["direction"],
+                max_distance=maximum[position],
+                ignore=ignore,
+            )
+        return results
     for position, state_index in enumerate(active_indices):
         state = states[state_index]
         ignore = (
@@ -1054,8 +1070,12 @@ def _trace_source_rays(
 
 
 def _world_signature(surfaces):
+    """Hash geometry and materials without byte-stream shape aliases."""
     digest = hashlib.blake2b(digest_size=16)
-    for surface in surfaces:
+    surface_list = tuple(surfaces)
+    digest.update(b"blend-acoustics-world-v2\0")
+    digest.update(len(surface_list).to_bytes(8, "little", signed=False))
+    for surface in surface_list:
         for value in (
             getattr(surface, "vertices", None),
             getattr(surface, "normal", None),
@@ -1069,10 +1089,21 @@ def _world_signature(surfaces):
             ),
         ):
             try:
-                data = np.ascontiguousarray(value, dtype=np.float64).tobytes()
+                array = np.ascontiguousarray(value, dtype=np.float64)
             except (TypeError, ValueError, OverflowError):
                 data = repr(value).encode("utf-8", "replace")
-            digest.update(data)
+                digest.update(b"repr\0")
+                digest.update(len(data).to_bytes(8, "little", signed=False))
+                digest.update(data)
+            else:
+                # Include shape and a delimiter: reshaping the same float bytes
+                # must not produce the same world signature.
+                digest.update(b"array\0")
+                digest.update(repr(array.shape).encode("ascii"))
+                digest.update(b"\0")
+                data = array.tobytes()
+                digest.update(len(data).to_bytes(8, "little", signed=False))
+                digest.update(data)
     return digest.digest()
 
 
@@ -1100,138 +1131,235 @@ def _emitter_key(obj):
 
 
 class RayTraceCache:
-    """Thread-safe BVH and source-ray cache for offline/preview snapshots."""
+    """Thread-safe BVH and source-ray cache for offline/preview snapshots.
+
+    Expensive BVH, ray, and beam construction happens outside the lock.  A
+    Blender timer must never wait for a worker's multi-second ray trace just to
+    read the cache; dictionary lookups and publication remain locked.
+    """
 
     def __init__(self):
         self._lock = threading.RLock()
         self._world_signature = None
         self._world = None
+        self._world_valid = False
+        # Publication order, not dictionary order, protects against a slow
+        # builder overwriting a newer world while it was tracing.
+        self._world_epoch = 0
+        # Only the currently published world has a generation.  An in-flight
+        # older world therefore cannot publish rays into a newer generation.
+        self._world_generations = {}
         self._rays = {}
         self._reflections = {}
 
+    @staticmethod
+    def _signature(surfaces):
+        try:
+            return _world_signature(surfaces)
+        except Exception:
+            return None
+
     def get_world(self, surfaces):
+        surface_list = tuple(surfaces)
+        signature = self._signature(surface_list)
         with self._lock:
+            if self._world_valid and signature == self._world_signature:
+                return self._world
+            epoch = self._world_epoch
+
+        valid = True
+        try:
+            world = RayTraceBVH(surface_list)
+        except Exception:
+            # A malformed or memory-heavy scene must not poison the cache with
+            # a half-built hierarchy.  Keep the signature unset so a later call
+            # retries a repaired scene.
+            valid = False
             try:
-                signature = _world_signature(surfaces)
+                world = RayTraceBVH(())
             except Exception:
-                signature = None
-            if signature != self._world_signature or self._world is None:
-                try:
-                    world = RayTraceBVH(surfaces)
-                except Exception:
-                    # A malformed or memory-heavy scene must not poison the
-                    # cache with a half-built hierarchy.  Keep the signature
-                    # unset so a later call can retry a repaired scene.
-                    self._world_signature = None
-                    try:
-                        fallback = RayTraceBVH(())
-                    except Exception:
-                        fallback = object.__new__(RayTraceBVH)
-                        fallback.surfaces = ()
-                        fallback.leaf_size = 4
-                        fallback.nodes = []
-                        fallback._gpu_payload = None
-                        fallback._valid_indices = ()
-                    self._world = fallback
-                    self._rays.clear()
-                    self._reflections.clear()
-                    return self._world
-                self._world_signature = signature
-                self._world = world
-                self._rays.clear()
-                self._reflections.clear()
-            return self._world
+                world = object.__new__(RayTraceBVH)
+                world.surfaces = ()
+                world.leaf_size = 4
+                world.nodes = []
+                world._gpu_payload = None
+                world._valid_indices = ()
+
+        with self._lock:
+            # Another thread may have published while this world was built.
+            # Reuse a matching result, but never overwrite a newer publication
+            # with this slower, potentially stale construction.
+            if self._world_valid and signature == self._world_signature:
+                return self._world
+            if epoch != self._world_epoch:
+                return world
+            self._world_epoch += 1
+            old_world = self._world
+            if old_world is not None and old_world is not world:
+                self._world_generations.pop(id(old_world), None)
+            self._world_signature = signature if valid else None
+            self._world = world
+            self._world_valid = valid
+            self._world_generations[id(world)] = self._world_epoch
+            self._rays.clear()
+            self._reflections.clear()
+            return world
 
     def get_rays(
         self, obj, surfaces, ray_count, bounces, max_distance, seed, use_gpu=True
     ):
+        surface_list = tuple(surfaces)
+        signature = self._signature(surface_list)
+        world = self.get_world(surface_list)
+        try:
+            ray_count = int(ray_count)
+            bounces = int(bounces)
+            max_distance = float(max_distance)
+            seed = int(seed)
+            emitter_key = _emitter_key(obj)
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            return []
+        use_gpu = bool(use_gpu)
         with self._lock:
-            world = self.get_world(surfaces)
-            try:
-                ray_count = int(ray_count)
-                bounces = int(bounces)
-                max_distance = float(max_distance)
-                seed = int(seed)
-            except (TypeError, ValueError, OverflowError):
-                return []
+            epoch = self._world_generations.get(id(world))
+            cacheable = (
+                epoch is not None
+                and self._world is world
+                and self._world_valid
+                and self._world_signature == signature
+            )
             key = (
-                self._world_signature,
-                _emitter_key(obj),
+                id(world),
+                epoch,
+                signature,
+                emitter_key,
                 ray_count,
                 bounces,
                 max_distance,
                 seed,
+                use_gpu,
             )
-            cached = self._rays.get(key)
-            if cached is not None:
-                return cached
-            try:
-                traced = _trace_source_rays(
-                    world,
-                    obj,
-                    ray_count,
-                    bounces,
-                    max_distance,
-                    seed,
-                    bool(use_gpu),
-                )
-            except Exception:
-                # Leave the entry uncached so a later call can recover after
-                # transient failures instead of replaying a broken trace.
-                return []
-            # Bound memory during long interactive sessions.  The BVH remains
-            # valid and will be reused; only old source-ray traces are dropped.
-            if len(self._rays) >= 32:
-                self._rays.clear()
-            self._rays[key] = traced
-            return traced
+            cached = self._rays.get(key) if cacheable else None
+        if cached is not None:
+            return cached
+        try:
+            # Do not hold the cache lock during this potentially long trace.
+            traced = _trace_source_rays(
+                world,
+                obj,
+                ray_count,
+                bounces,
+                max_distance,
+                seed,
+                use_gpu,
+            )
+        except Exception:
+            # Leave the entry uncached so a later call can recover after
+            # transient failures instead of replaying a broken trace.
+            return []
+        with self._lock:
+            # Recheck both the generation and the key after tracing.  Another
+            # caller may have published the same request while this one ran;
+            # return that immutable result instead of overwriting it.
+            cacheable = (
+                cacheable
+                and epoch is not None
+                and self._world_generations.get(id(world)) == epoch
+                and self._world is world
+                and self._world_valid
+                and self._world_signature == signature
+            )
+            if cacheable:
+                existing = self._rays.get(key)
+                if existing is not None:
+                    return existing
+                # Bound memory during long interactive sessions.  The BVH remains
+                # valid and will be reused; only old source-ray traces are dropped.
+                if len(self._rays) >= 32:
+                    self._rays.clear()
+                self._rays[key] = traced
+        return traced
 
     def get_reflections(
         self, obj, surfaces, max_depth, max_paths, seed=17, bvh=None
     ):
         """Return a cached listener-independent beam reflection tree."""
-        with self._lock:
-            world = self.get_world(surfaces)
-            if bvh is None:
-                bvh = world
-            _, depth, paths = _bounded_reflection_request(
-                len(surfaces), max_depth, max_paths
+        surface_list = tuple(surfaces)
+        signature = self._signature(surface_list)
+        world = self.get_world(surface_list)
+        if bvh is None:
+            bvh = world
+        # A BVH built for another world must never contribute polygons or
+        # surface indices to this world's reflection tree.
+        bvh_signature = self._signature(getattr(bvh, "surfaces", ()))
+        if bvh_signature != signature:
+            return ()
+        _, depth, paths = _bounded_reflection_request(
+            len(surface_list), max_depth, max_paths
+        )
+        if depth <= 0 or paths <= 0:
+            return ()
+        try:
+            source = tuple(
+                float(value) for value in obj.matrix_world.translation
             )
-            if depth <= 0 or paths <= 0:
-                return ()
-            try:
-                source = tuple(
-                    float(value) for value in obj.matrix_world.translation
-                )
-            except (AttributeError, TypeError, ValueError, OverflowError):
-                return ()
-            if not all(math.isfinite(value) for value in source):
-                return ()
+            seed = int(seed)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return ()
+        if not all(math.isfinite(value) for value in source):
+            return ()
+        with self._lock:
+            epoch = self._world_generations.get(id(world))
+            cacheable = (
+                epoch is not None
+                and bvh is world
+                and self._world is world
+                and self._world_valid
+                and self._world_signature == signature
+            )
             key = (
-                self._world_signature,
+                id(bvh),
+                bvh_signature,
+                epoch if cacheable else None,
                 source,
                 depth,
                 paths,
-                int(seed),
+                seed,
             )
-            cached = self._reflections.get(key)
-            if cached is not None:
-                return cached
-            try:
-                nodes = _trace_reflection_beams(
-                    np.asarray(source, dtype=np.float64),
-                    surfaces,
-                    bvh,
-                    depth,
-                    paths,
-                    seed,
-                )
-            except Exception:
-                return ()
-            if len(self._reflections) >= 32:
-                self._reflections.clear()
-            self._reflections[key] = nodes
-            return nodes
+            cached = self._reflections.get(key) if cacheable else None
+        if cached is not None:
+            return cached
+        try:
+            # Beam construction can be substantial on dense scenes.  Keep the
+            # cache lock free while tracing and publish only after rechecking.
+            nodes = _trace_reflection_beams(
+                np.asarray(source, dtype=np.float64),
+                surface_list,
+                bvh,
+                depth,
+                paths,
+                seed,
+            )
+        except Exception:
+            return ()
+        with self._lock:
+            cacheable = (
+                cacheable
+                and epoch is not None
+                and self._world_generations.get(id(world)) == epoch
+                and self._world is world
+                and self._world_valid
+                and self._world_signature == signature
+                and bvh is world
+            )
+            if cacheable:
+                existing = self._reflections.get(key)
+                if existing is not None:
+                    return existing
+                if len(self._reflections) >= 32:
+                    self._reflections.clear()
+                self._reflections[key] = nodes
+        return nodes
 
 
 def warm_source_rays(

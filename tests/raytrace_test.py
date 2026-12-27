@@ -317,6 +317,144 @@ def _check_cache_reuse_and_invalidation():
         raytrace._trace_source_rays = original
 
 
+def _check_concurrent_cache_publication():
+    """Barrier-controlled tests for lock-free cache construction/publication."""
+    surfaces = _room_surfaces()
+    obj = _speaker((0.0, -2.0, 0.0))
+
+    # Two identical requests may trace concurrently, but the first published
+    # result must win rather than being overwritten by a slower caller.
+    cache = raytrace.RayTraceCache()
+    cache.get_world(surfaces)
+    original_trace = raytrace._trace_source_rays
+    first_started = threading.Event()
+    allow_first = threading.Event()
+
+    def racing_trace(*args, **kwargs):
+        if threading.current_thread().name == "ray-first":
+            first_started.set()
+            allow_first.wait(5.0)
+            return "first"
+        return "second"
+
+    raytrace._trace_source_rays = racing_trace
+    first_result = []
+    second_result = []
+    try:
+        first = threading.Thread(
+            name="ray-first",
+            target=lambda: first_result.append(
+                cache.get_rays(obj, surfaces, 4, 1, 100.0, 17, use_gpu=False)
+            ),
+        )
+        second = threading.Thread(
+            name="ray-second",
+            target=lambda: second_result.append(
+                cache.get_rays(obj, surfaces, 4, 1, 100.0, 17, use_gpu=False)
+            ),
+        )
+        first.start()
+        assert first_started.wait(5.0)
+        second.start()
+        second.join(5.0)
+        assert not second.is_alive(), "second ray trace did not finish"
+        with cache._lock:
+            assert list(cache._rays.values()) == ["second"]
+        allow_first.set()
+        first.join(5.0)
+        assert not first.is_alive(), "first ray trace did not finish"
+        assert first_result == ["second"] and second_result == ["second"]
+        with cache._lock:
+            assert list(cache._rays.values()) == ["second"]
+    finally:
+        allow_first.set()
+        raytrace._trace_source_rays = original_trace
+
+    # CPU and GPU traces are different requests and must have separate entries.
+    backend_cache = raytrace.RayTraceCache()
+    backend_calls = []
+
+    def backend_trace(*args, **kwargs):
+        use_gpu = args[-1]
+        backend_calls.append(use_gpu)
+        return "gpu" if use_gpu else "cpu"
+
+    raytrace._trace_source_rays = backend_trace
+    try:
+        assert backend_cache.get_rays(
+            obj, surfaces, 4, 1, 100.0, 17, use_gpu=False
+        ) == "cpu"
+        assert backend_cache.get_rays(
+            obj, surfaces, 4, 1, 100.0, 17, use_gpu=True
+        ) == "gpu"
+        assert backend_cache.get_rays(
+            obj, surfaces, 4, 1, 100.0, 17, use_gpu=False
+        ) == "cpu"
+        assert backend_calls == [False, True]
+        with backend_cache._lock:
+            assert len(backend_cache._rays) == 2
+    finally:
+        raytrace._trace_source_rays = original_trace
+
+    # Reflection beams use the same first-publication-wins rule.
+    reflection_cache = raytrace.RayTraceCache()
+    world = reflection_cache.get_world(surfaces)
+    original_beams = raytrace._trace_reflection_beams
+    beam_started = threading.Event()
+    allow_beam = threading.Event()
+
+    def racing_beams(*args, **kwargs):
+        if threading.current_thread().name == "beam-first":
+            beam_started.set()
+            allow_beam.wait(5.0)
+            return "first-beams"
+        return "second-beams"
+
+    raytrace._trace_reflection_beams = racing_beams
+    first_beams = []
+    second_beams = []
+    try:
+        first = threading.Thread(
+            name="beam-first",
+            target=lambda: first_beams.append(
+                reflection_cache.get_reflections(
+                    obj, surfaces, 1, 512, bvh=world
+                )
+            ),
+        )
+        second = threading.Thread(
+            name="beam-second",
+            target=lambda: second_beams.append(
+                reflection_cache.get_reflections(
+                    obj, surfaces, 1, 512, bvh=world
+                )
+            ),
+        )
+        first.start()
+        assert beam_started.wait(5.0)
+        second.start()
+        second.join(5.0)
+        assert not second.is_alive(), "second reflection trace did not finish"
+        with reflection_cache._lock:
+            assert list(reflection_cache._reflections.values()) == ["second-beams"]
+        allow_beam.set()
+        first.join(5.0)
+        assert not first.is_alive(), "first reflection trace did not finish"
+        assert first_beams == ["second-beams"]
+        assert second_beams == ["second-beams"]
+
+        other_surfaces = _quad(
+            [(20, -2, -2), (20, 2, -2), (20, 2, 2), (20, -2, 2)]
+        )
+        other_bvh = raytrace.RayTraceBVH(other_surfaces)
+        assert reflection_cache.get_reflections(
+            obj, surfaces, 1, 512, bvh=other_bvh
+        ) == (), "mismatched surfaces/BVH produced a reflection tree"
+    finally:
+        allow_beam.set()
+        raytrace._trace_reflection_beams = original_beams
+
+
 def _check_edge_cases():
     # Closely spaced transmissive walls must not be skipped by a fixed advance.
     gap = 5.0e-5
@@ -439,6 +577,18 @@ def _check_edge_cases():
 
 def _check_cache_keys_speed_and_noise():
     surfaces = _room_surfaces()
+    reshaped = [
+        renderer.Surface(
+            surface.vertices.reshape(-1),
+            surface.normal,
+            surface.area,
+            surface.absorption,
+            surface.scattering,
+            surface.transmission,
+        )
+        for surface in surfaces
+    ]
+    assert raytrace._world_signature(surfaces) != raytrace._world_signature(reshaped)
     bounds = (np.array([-5.0, -5.0, -5.0]), np.array([5.0, 5.0, 5.0]))
     cache = raytrace.RayTraceCache()
     original = raytrace._trace_source_rays
@@ -871,6 +1021,26 @@ def _check_bvh_hardening_and_gpu():
                 cpu_ray.hits[0].travel_distance - gpu_ray.hits[0].travel_distance
             ) < 1.0e-8
 
+    # A forced GPU miss must fall back to the valid CPU BVH hit.
+    original_ray_cast_batch = gpu_accel.ray_cast_batch
+    gpu_accel.ray_cast_batch = lambda origins, directions, maximum, ignored, triangles: (
+        np.zeros(len(origins)), np.full(len(origins), -1, dtype=np.int64)
+    )
+    try:
+        states = [{
+            "current": np.array([-1.0, 0.0, 0.0]),
+            "direction": np.array([1.0, 0.0, 0.0]),
+            "travelled": 0.0,
+            "ignored": None,
+        }]
+        hits = raytrace._batch_ray_cast(
+            bvh, states, [0], 5.0, bvh.gpu_triangles()
+        )
+        assert hits[0] is not None and hits[0].index >= len(malformed)
+        assert abs(hits[0].distance - 1.0) < 1.0e-8
+    finally:
+        gpu_accel.ray_cast_batch = original_ray_cast_batch
+
     # Invalid limits must return empty/bounded results instead of allocating.
     obj = _speaker((-1.0, 0.0, 0.0))
     assert raytrace._trace_source_rays(bvh, obj, 0, 1, 100.0, 17) == []
@@ -999,6 +1169,7 @@ def main():
         _check_cache_reuse_and_invalidation()
         _check_edge_cases()
         _check_cache_keys_speed_and_noise()
+        _check_concurrent_cache_publication()
         _check_normalization_alignment()
         _check_beam_reflection_tree()
         _check_bvh_hardening_and_gpu()
