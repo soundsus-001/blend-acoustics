@@ -6,7 +6,7 @@ bl_info = {
     "version": (1, 7, 0),
     "blender": (5, 3, 0),
     "location": "3D View > Sidebar > Acoustics; Properties > Material/Object/Scene",
-    "description": "Geometric-acoustics real-time preview and offline rendering (image-source and Cycles ray tracing) with acoustic materials and native speakers",
+    "description": "Geometric and experimental wave-field real-time preview and offline rendering with acoustic materials and native speakers",
     "category": "Sound",
 }
 

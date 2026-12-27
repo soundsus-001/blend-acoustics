@@ -55,6 +55,12 @@ class ImagePath:
     distance: float
     points: list[np.ndarray]
     reflection: np.ndarray
+    # A diffraction path uses the product of its two edge-distance spreading
+    # terms instead of the specular path's single 1/distance term.  Keep this
+    # explicit so the shared path-amplitude code cannot accidentally apply the
+    # wrong delay and attenuation to an edge arrival.
+    diffraction: bool = False
+    edge_surfaces: tuple[int, ...] = ()
 
 
 def _material_acoustics(material):
@@ -262,14 +268,15 @@ def _direct_transmission(start, end, surfaces):
 
 
 # Rays in these directions test whether sound can escape into Blender's
-# infinite world.  A closed room returns a hit in every direction; an open
-# wall, floor, or missing ceiling lets at least one ray escape.
+# infinite world.  Use all 26 neighbour directions, not just axes and body
+# diagonals: a missing wall or a narrow open end must not be hidden by a
+# coarse set of probes.  A closed room returns a hit in every direction.
 _ENCLOSURE_DIRECTIONS = tuple(
     np.array([x, y, z], dtype=np.float64) / math.sqrt(x * x + y * y + z * z)
     for x in (-1, 0, 1)
     for y in (-1, 0, 1)
     for z in (-1, 0, 1)
-    if (x, y, z) != (0, 0, 0) and (x != 0) + (y != 0) + (z != 0) in (1, 3)
+    if (x, y, z) != (0, 0, 0)
 )
 
 
@@ -312,8 +319,12 @@ def _point_enclosure_fraction(point, surfaces, bounds):
     return hits / max(1, len(_ENCLOSURE_DIRECTIONS))
 
 
-_ENCLOSURE_LOWER = 0.70
-_ENCLOSURE_UPPER = 0.96
+# A single escaping probe is enough to make an open world non-reverberant.
+# The lower threshold is deliberately high: a corridor with one open end is
+# not a diffuse room, and its corner arrivals are handled by edge diffraction
+# below rather than by a room-wide noise tail.
+_ENCLOSURE_LOWER = 0.97
+_ENCLOSURE_UPPER = 1.0
 
 
 def _enclosure_factor(source_position, listener_position, surfaces, bounds):
@@ -526,6 +537,146 @@ def _evaluate_image_path(source, receiver, sequence, surfaces):
     if distance <= _EPSILON:
         return None
     return ImagePath(distance, points, reflection)
+
+
+def _edge_vertex_key(point):
+    """Quantize a vertex so triangulated mesh edges can be reunited."""
+    return tuple(int(round(float(value) * 100000.0)) for value in point)
+
+
+def _point_segment_distance(point, start, end):
+    segment = end - start
+    length_squared = float(np.dot(segment, segment))
+    if length_squared <= _EPSILON:
+        return float(np.linalg.norm(point - start))
+    fraction = float(np.dot(point - start, segment) / length_squared)
+    fraction = max(0.0, min(1.0, fraction))
+    return float(np.linalg.norm(point - (start + fraction * segment)))
+
+
+def _diffraction_edge_candidates(source, receiver, surfaces):
+    """Return real mesh edges near the shadow ray, not triangle diagonals.
+
+    A quad is normally stored as two coplanar triangles.  Their shared diagonal
+    is only a tessellation artifact and must not create a fictitious acoustic
+    arrival.  Boundary edges and edges between non-coplanar faces are physical
+    diffraction edges.  Reunite shared vertices before making that decision so
+    triangulated room walls retain their actual corners.
+    """
+    edges = {}
+    for surface_index, surface in enumerate(surfaces):
+        vertices = surface.vertices
+        for first, second in ((0, 1), (1, 2), (2, 0)):
+            a = vertices[first]
+            b = vertices[second]
+            key = tuple(sorted((_edge_vertex_key(a), _edge_vertex_key(b))))
+            if key not in edges:
+                edges[key] = [a.copy(), b.copy(), []]
+            edges[key][2].append((surface_index, surface.normal))
+
+    candidates = []
+    for a, b, adjacent in edges.values():
+        length = float(np.linalg.norm(b - a))
+        if length <= 1.0e-5:
+            continue
+        if len(adjacent) > 1:
+            reference = adjacent[0][1]
+            coplanar = all(
+                abs(float(np.dot(reference, normal))) >= 1.0 - 1.0e-5
+                for _, normal in adjacent[1:]
+            )
+            if coplanar:
+                continue
+        surface_indices = tuple(sorted({index for index, _ in adjacent}))
+        midpoint = (a + b) * 0.5
+        candidates.append(
+            (
+                _point_segment_distance(midpoint, source, receiver),
+                length,
+                a,
+                b,
+                surface_indices,
+            )
+        )
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[:64]
+
+
+def _segment_clear_for_diffraction(start, end, surfaces, edge_point):
+    """Check both legs while allowing only the actual edge contact point."""
+    direction = end - start
+    tolerance = max(1.0e-4, float(np.linalg.norm(direction)) * 1.0e-6)
+    for surface in surfaces:
+        parameter = _ray_triangle_parameter(start, direction, surface)
+        if parameter is None:
+            continue
+        hit = start + parameter * direction
+        if float(np.linalg.norm(hit - edge_point)) <= tolerance:
+            continue
+        return False
+    return True
+
+
+def _diffraction_paths(source, receiver, surfaces, max_paths=24):
+    """Approximate the first edge-diffracted arrivals around a shadowing wall.
+
+    This is a localized Keller-style fallback, not a claim to solve the wave
+    equation.  Each valid path goes source -> one mesh edge -> listener.  Its
+    delay is the actual two-leg distance, while pressure spreading uses
+    ``1/sqrt(r_source * r_listener)``.  Low bands diffract more strongly than
+    high bands, and material absorption at the edge reduces the coefficient.
+    No diffuse or room-wide tail is generated by this function.
+    """
+    if not surfaces or _segment_blocked(source, receiver, surfaces) is False:
+        return []
+    direct_distance = float(np.linalg.norm(receiver - source))
+    if direct_distance <= _EPSILON:
+        return []
+
+    paths = []
+    band_frequencies = np.array([500.0, 1500.0, 3000.0], dtype=np.float64)
+    band_diffraction = 0.35 * np.sqrt(1000.0 / band_frequencies)
+    for _, _, a, b, edge_surface_indices in _diffraction_edge_candidates(
+        source, receiver, surfaces
+    ):
+        # The midpoint is the usual case for a vertical corridor corner.  Try
+        # quarter points as a fallback for an edge whose midpoint is occluded.
+        for fraction in (0.5, 0.25, 0.75):
+            edge_point = a + (b - a) * fraction
+            source_distance = float(np.linalg.norm(edge_point - source))
+            listener_distance = float(np.linalg.norm(receiver - edge_point))
+            if min(source_distance, listener_distance) <= _EPSILON:
+                continue
+            if not _segment_clear_for_diffraction(
+                source, edge_point, surfaces, edge_point
+            ):
+                continue
+            if not _segment_clear_for_diffraction(
+                edge_point, receiver, surfaces, edge_point
+            ):
+                continue
+
+            adjacent = [surfaces[index] for index in edge_surface_indices]
+            absorption = np.mean(
+                [surface.absorption for surface in adjacent], axis=0
+            )
+            edge_reflection = np.sqrt(np.clip(1.0 - absorption, 0.0, 1.0))
+            reflection = band_diffraction * edge_reflection
+            paths.append(
+                ImagePath(
+                    source_distance + listener_distance,
+                    [edge_point],
+                    reflection,
+                    diffraction=True,
+                    edge_surfaces=edge_surface_indices,
+                )
+            )
+            # One arrival per geometric edge avoids coherently stacking several
+            # samples along the same edge into an artificial spike.
+            break
+        if len(paths) >= max_paths:
+            break
+    return paths
 
 
 def _speaker_source_sound(obj):
@@ -1323,13 +1474,14 @@ def _normalization_reference_peak(
     amplitudes = _direct_band_amplitudes(obj, reference_position, (), settings)
     reference_peak = source_peak * float(np.max(amplitudes))
 
+    enclosure_factor = _enclosure_factor(
+        source_position, reference_position, surfaces, bounds
+    ) if surfaces and bounds is not None else 0.0
     if (
         getattr(settings, "diffuse_reverb", False)
         and surfaces
         and bounds is not None
-        and _reverb_is_enclosed(
-            source_position, reference_position, surfaces, bounds
-        )
+        and enclosure_factor > 0.0
     ):
         rate = sample_rate
         if rate is None:
@@ -1338,7 +1490,10 @@ def _normalization_reference_peak(
             except (AttributeError, TypeError, ValueError):
                 rate = 48000
         tails_specs = [
-            _tail_parameters(surfaces, bounds, band) for band in range(3)
+            _tail_parameters(
+                surfaces, bounds, band, enclosure_factor=enclosure_factor
+            )
+            for band in range(3)
         ]
         if any(spec is not None for spec in tails_specs):
             source_masks = _band_masks(len(samples), int(rate))
@@ -1369,9 +1524,19 @@ def _path_band_amplitudes(obj, path, sequence, listener_position, surfaces, sett
     initial_direction = path.points[0] - source_position
     directivity = _directivity(props, forward, initial_direction)
     remaining_surfaces = [
-        surface for index, surface in enumerate(surfaces) if index not in sequence
+        surface
+        for index, surface in enumerate(surfaces)
+        if index not in sequence and index not in path.edge_surfaces
     ]
     transmission = _direct_transmission(path.points[-1], listener_position, remaining_surfaces)
+    if path.diffraction:
+        source_distance = float(np.linalg.norm(path.points[0] - source_position))
+        listener_distance = float(np.linalg.norm(listener_position - path.points[-1]))
+        denominator = math.sqrt(
+            max(source_distance * listener_distance, distance_floor * distance_floor, _EPSILON)
+        )
+    else:
+        denominator = max(path.distance, distance_floor)
     return np.array(
         [
             gain
@@ -1379,7 +1544,7 @@ def _path_band_amplitudes(obj, path, sequence, listener_position, surfaces, sett
             * transmission
             * _air_factor(settings, path.distance, band)
             * float(path.reflection[band])
-            / max(path.distance, distance_floor)
+            / denominator
             for band in range(3)
         ],
         dtype=np.float64,
@@ -1412,7 +1577,8 @@ def _speaker_impulse_response(
     """
     source_position = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
     gain, _ = _speaker_gain_and_distance_floor(obj.blend_acoustics_emitter)
-    reverb_allowed = _reverb_is_enclosed(source_position, listener_position, surfaces, bounds)
+    enclosure_factor = _enclosure_factor(source_position, listener_position, surfaces, bounds)
+    reverb_allowed = settings.diffuse_reverb and enclosure_factor > 0.0
     length = int(output_length)
     channels = audio_channel_count(settings) if channels is None else int(channels)
     impulses = [np.zeros((length, channels), dtype=np.float64) for _ in range(3)]
@@ -1430,9 +1596,11 @@ def _speaker_impulse_response(
             paths.append((path, sequence, amplitudes))
 
     tail_specs = [None, None, None]
-    if settings.diffuse_reverb and reverb_allowed:
+    if reverb_allowed:
         for band in range(3):
-            tail_specs[band] = _tail_parameters(surfaces, bounds, band)
+            tail_specs[band] = _tail_parameters(
+                surfaces, bounds, band, enclosure_factor=enclosure_factor
+            )
     tail_fields = _tail_fields(
         tail_specs,
         length,
@@ -1449,6 +1617,22 @@ def _speaker_impulse_response(
     direct_amplitudes = _direct_band_amplitudes(
         obj, listener_position, surfaces, settings
     )
+
+    # A shadowed direct ray can still have a real wave arrival around a nearby
+    # edge, even when some specular images also exist.  Add only localized
+    # paths; never substitute a diffuse room tail for them, especially in an
+    # open hallway or an open Blender world.
+    if _segment_blocked(source_position, listener_position, surfaces):
+        for path in _diffraction_paths(source_position, listener_position, surfaces):
+            paths.append(
+                (
+                    path,
+                    (),
+                    _path_band_amplitudes(
+                        obj, path, (), listener_position, surfaces, settings
+                    ),
+                )
+            )
 
     for band in range(3):
         impulse = impulses[band]
@@ -1596,7 +1780,48 @@ def render_scene(scene):
             )
         source_masks = _band_masks(len(source), sample_rate)
         source_bands = _split_bands(source, source_masks)
-        if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "CYCLES":
+        backend = getattr(settings, "acoustic_backend", "IMAGE_SOURCE")
+        if backend == "WAVE":
+            from .wave import render_wave_speaker
+
+            try:
+                output += render_wave_speaker(
+                    obj,
+                    listener_position,
+                    listener_forward,
+                    listener_right,
+                    listener_up,
+                    surfaces,
+                    bounds,
+                    settings,
+                    source_bands,
+                    sample_rate,
+                    output_length,
+                    speed_of_sound,
+                    seed=17 + index * 101,
+                    convolve_source=True,
+                    max_cells=getattr(settings, "wave_max_cells", 65536),
+                    # Offline WAVE retains the requested output duration.
+                    max_seconds=output_length / float(sample_rate),
+                )
+            except Exception as exc:
+                warnings.append(f"Wave acoustic render failed: {exc}; using image source")
+                output += _render_speaker(
+                    obj,
+                    listener_position,
+                    listener_forward,
+                    listener_right,
+                    listener_up,
+                    surfaces,
+                    bounds,
+                    settings,
+                    source_bands,
+                    sample_rate,
+                    output_length,
+                    speed_of_sound,
+                    seed=17 + index * 101,
+                )
+        elif backend == "CYCLES":
             from .cycles import render_cycles_speaker
 
             try:

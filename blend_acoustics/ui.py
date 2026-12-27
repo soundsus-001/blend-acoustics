@@ -76,6 +76,10 @@ class BLENDACOUSTICS_PT_scene(bpy.types.Panel):
             layout.prop(settings, "cycles_resolution")
             layout.prop(settings, "realtime_cycles_resolution")
             layout.prop(settings, "realtime_cycles_samples")
+        elif settings.acoustic_backend == "WAVE":
+            layout.prop(settings, "wave_max_cells")
+            layout.prop(settings, "wave_max_seconds")
+            layout.label(text="Experimental: grid-limited bandwidth; FDTD can be slow")
         layout.prop(settings, "sample_rate")
         layout.prop(settings, "channel_layout")
         layout.prop(settings, "duration")
@@ -201,6 +205,10 @@ class BLENDACOUSTICS_PT_view(bpy.types.Panel):
             layout.prop(settings, "cycles_resolution")
             layout.prop(settings, "realtime_cycles_resolution")
             layout.prop(settings, "realtime_cycles_samples")
+        elif settings.acoustic_backend == "WAVE":
+            layout.prop(settings, "wave_max_cells")
+            layout.prop(settings, "wave_max_seconds")
+            layout.label(text="Experimental: grid-limited bandwidth; FDTD can be slow")
         layout.prop(settings, "channel_layout")
         layout.prop(settings, "air_absorption")
         if settings.air_absorption:

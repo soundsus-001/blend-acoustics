@@ -196,10 +196,11 @@ def _update_listener_object(self, context):
 class BlendAcousticsSceneProperties(PropertyGroup):
     acoustic_backend: EnumProperty(
         name="Acoustic renderer",
-        description="Cycles uses a plugin-local acoustic render pass; image source is a fast fallback",
+        description="Cycles uses a plugin-local acoustic render pass; image source is a fast fallback; WAVE is experimental and resolution-limited",
         items=[
             ("CYCLES", "Cycles (plugin)", "Use Cycles ray tracing through a plugin-owned acoustic pass"),
             ("IMAGE_SOURCE", "Image source", "Use the add-on's fast image-source renderer"),
+            ("WAVE", "Wave field (experimental)", "Use a resolution-limited 3D FDTD wave-field solver; coarse grids are not full-bandwidth"),
         ],
         default="CYCLES",
     )
@@ -239,6 +240,21 @@ class BlendAcousticsSceneProperties(PropertyGroup):
         min=1,
         max=16,
         default=1,
+    )
+    wave_max_cells: IntProperty(
+        name="Wave grid cell budget",
+        description="Experimental FDTD grid budget; larger grids resolve higher frequencies at greater CPU/memory cost",
+        min=1024,
+        max=1048576,
+        default=65536,
+    )
+    wave_max_seconds: FloatProperty(
+        name="Wave preview duration (s)",
+        description="Maximum FDTD impulse-response duration for real-time preview (capped at 12 seconds); offline WAV renders retain the requested output duration",
+        min=0.05,
+        max=12.0,
+        default=12.0,
+        subtype="TIME",
     )
     sample_rate: EnumProperty(
         name="Sample rate",

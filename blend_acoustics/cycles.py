@@ -22,9 +22,12 @@ from .renderer import (
     _add_impulse,
     _air_factor,
     _direct_band_amplitudes,
+    _diffraction_paths,
+    _enclosure_factor,
     _fft_convolve,
     _material_acoustics,
-    _reverb_is_enclosed,
+    _path_band_amplitudes,
+    _segment_blocked,
     _speaker_forward,
     _speaker_gain_and_distance_floor,
     _spatial_channel_response,
@@ -821,11 +824,12 @@ def _impulse_from_panorama(
         path_delays = np.zeros(0, dtype=np.float64)
 
     tail_specs = [None, None, None]
-    if settings.diffuse_reverb and _reverb_is_enclosed(
-        source_position, listener_position, surfaces, bounds
-    ):
+    enclosure_factor = _enclosure_factor(source_position, listener_position, surfaces, bounds)
+    if settings.diffuse_reverb and enclosure_factor > 0.0:
         for band in range(3):
-            tail_specs[band] = _tail_parameters(surfaces, bounds, band)
+            tail_specs[band] = _tail_parameters(
+                surfaces, bounds, band, enclosure_factor=enclosure_factor
+            )
     tail_fields = _tail_fields(
         tail_specs,
         output_length,
@@ -839,6 +843,17 @@ def _impulse_from_panorama(
         noise_factory=noise_factory,
         noise_id=noise_id,
     )
+    diffraction_paths = []
+    if _segment_blocked(source_position, listener_position, surfaces):
+        for path in _diffraction_paths(source_position, listener_position, surfaces):
+            diffraction_paths.append(
+                (
+                    path,
+                    _path_band_amplitudes(
+                        obj, path, (), listener_position, surfaces, settings
+                    ),
+                )
+            )
     for band in range(3):
         impulse = np.zeros((output_length, channels), dtype=np.float64)
         direct_gains, direct_delays = _spatial_channel_response(
@@ -858,6 +873,30 @@ def _impulse_from_panorama(
             channel_gains=direct_gains,
             channel_delays=direct_delays,
         )
+
+        # Cycles traces transport paths, but a shadowed direct ray can still
+        # have a localized wave arrival around a real mesh edge.  Use the same
+        # bounded fallback as the image-source renderer rather than allowing a
+        # missing far wall to silence the listener or inventing a room tail.
+        for path, path_amplitudes in diffraction_paths:
+            arrival_direction = path.points[-1] - listener_position
+            path_gains, diffraction_delays = _spatial_channel_response(
+                arrival_direction,
+                listener_forward,
+                listener_right,
+                listener_up,
+                channels,
+                band,
+            )
+            _add_impulse(
+                impulse,
+                path.distance / max(speed_of_sound, 1.0e-6),
+                path_amplitudes[band],
+                0.0,
+                sample_rate,
+                channel_gains=path_gains,
+                channel_delays=diffraction_delays,
+            )
 
         if len(xs):
             gains, ear_delays = _spatial_channel_responses(

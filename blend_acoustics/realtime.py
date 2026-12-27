@@ -20,6 +20,7 @@ import numpy as np
 from .properties import audio_channel_count
 from .renderer import (
     _direct_band_amplitudes,
+    _enclosure_factor,
     _evaluate_image_path,
     _fft_convolve,
     _frame_from_listener_transform,
@@ -28,7 +29,6 @@ from .renderer import (
     _load_source,
     _normalization_reference_peak,
     _path_band_amplitudes,
-    _reverb_is_enclosed,
     _reflection_sequences,
     _scene_surfaces,
     _speaker_impulse_response,
@@ -204,14 +204,40 @@ def _preview_peak_estimate(source_bands, impulses):
 def _compute_convolution_impulses(job):
     """Compute impulse responses for one snapshot job.
 
-    Image-source physics is pure NumPy and may run on the audio worker.
-    Cycles renders Blender data and must run on Blender's main thread.
+    Image-source and WAVE physics operate on snapshots and pure NumPy and may
+    run on the audio worker.  Cycles renders Blender data and must run on
+    Blender's main thread.
     """
     settings = job["settings"]
     obj = job["obj"]
     listener_frame = job["listener_frame"]
     listener_position, listener_forward, listener_right, listener_up = listener_frame
-    if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "CYCLES":
+    backend = getattr(settings, "acoustic_backend", "IMAGE_SOURCE")
+    if backend == "WAVE":
+        # FDTD operates on the immutable snapshot and NumPy arrays, so it can
+        # use the same background worker as image-source physics.
+        from .wave import render_wave_speaker
+
+        return render_wave_speaker(
+            obj,
+            listener_position,
+            listener_forward,
+            listener_right,
+            listener_up,
+            job["surfaces"],
+            job["bounds"],
+            settings,
+            job["source_band_samples"],
+            job["rate"],
+            job["length"],
+            job["speed"],
+            job["seed"],
+            convolve_source=False,
+            channels=job["channels"],
+            max_cells=getattr(settings, "wave_max_cells", 65536),
+            max_seconds=min(12.0, float(getattr(settings, "wave_max_seconds", 12.0))),
+        )
+    if backend == "CYCLES":
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Cycles real-time preview must render on Blender's main thread")
         render_scene = job.get("render_scene")
@@ -549,7 +575,11 @@ class RealtimePreview:
         requested = audio_channel_count(settings)
         self.device = _get_audio_device(requested)
         self.requested_channels = requested
-        self.channels = max(1, int(self.device.channels))
+        try:
+            actual_channels = int(self.device.channels)
+        except (TypeError, ValueError, AttributeError):
+            actual_channels = requested
+        self.channels = max(1, actual_channels)
         self.rate = max(8000, int(self.device.rate))
         self.warnings = []
         if self.channels != requested:
@@ -810,13 +840,13 @@ class RealtimePreview:
         signature = []
         for obj, _ in _live_voices(self.voices):
             props = obj.blend_acoustics_emitter
-            allowed = False
+            factor = 0.0
             if settings.diffuse_reverb and props.enabled and self.surfaces and self.bounds is not None:
                 source_position = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
-                allowed = _reverb_is_enclosed(
+                factor = _enclosure_factor(
                     source_position, listener_position, self.surfaces, self.bounds
                 )
-            signature.append((_object_pointer(obj), bool(allowed)))
+            signature.append((_object_pointer(obj), round(float(factor), 6)))
         return tuple(signature)
 
     def _rebuild_reverb(self, listener_position=None):
@@ -829,11 +859,12 @@ class RealtimePreview:
                 if not obj.blend_acoustics_emitter.enabled:
                     continue
                 source_position = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
-                if not _reverb_is_enclosed(
+                factor = _enclosure_factor(
                     source_position, listener_position, self.surfaces, self.bounds
-                ):
+                )
+                if factor <= 0.0:
                     continue
-                sound, handle = self._make_clock(volume=1.0)
+                sound, handle = self._make_clock(volume=factor)
                 self._reverb_sounds.append(sound)
                 self.reverb_voices.append((obj, handle))
         self._reverb_enclosure_signature_value = self._reverb_enclosure_signature(
@@ -863,11 +894,18 @@ class RealtimePreview:
         """Start prepared voices and crossfade from the currently audible ones."""
         self._prune_removed_objects()
         valid = [record for record in prepared if "error" not in record]
-        if not valid:
+        if prepared and not valid:
             for record in prepared:
                 if "error" in record:
                     print(f"Blend Acoustics real-time update failed: {record['error']}")
+            # A failed replacement must not fade out the last known-good graph.
             return
+        error_pointers = {
+            record.get("pointer") for record in prepared if "error" in record
+        }
+        for record in prepared:
+            if "error" in record:
+                print(f"Blend Acoustics real-time update failed: {record['error']}")
         now = time.monotonic()
         initial_playback_position = None
         for record in self._convolution_records:
@@ -887,6 +925,10 @@ class RealtimePreview:
         fade_records = []
         new_records = []
         for record in self._convolution_records:
+            # If only one speaker's replacement failed, keep that speaker's
+            # previous graph active while the other speakers crossfade.
+            if _object_pointer(record["obj"]) in error_pointers:
+                continue
             if not record["fading_out"]:
                 record["fading_out"] = True
                 record["fade_start"] = now
@@ -1078,6 +1120,8 @@ class RealtimePreview:
             "cycles_resolution",
             "realtime_cycles_resolution",
             "realtime_cycles_samples",
+            "wave_max_cells",
+            "wave_max_seconds",
             "air_absorption",
             "air_absorption_strength",
             "diffuse_reverb",
@@ -1134,7 +1178,7 @@ class RealtimePreview:
 
         Cycles renders temporary Blender data and calls the render operator, so
         its rebuild stays synchronous on Blender's main thread.  Image-source
-        physics is pure NumPy and can be built on the background worker.
+        and WAVE physics are pure NumPy and can be built on the background worker.
         """
         if not self.active:
             return
@@ -1154,16 +1198,21 @@ class RealtimePreview:
                     prepared.append({"pointer": job["pointer"], "error": str(exc)})
             self._install_convolution(prepared)
             return
+        # Every requested snapshot gets a new generation.  In particular, a
+        # listener update queued behind a busy worker must invalidate the older
+        # result even though no synchronous rebuild occurs on this frame.
+        self._convolution_generation += 1
+        generation = self._convolution_generation
         if self._convolution_future is not None:
             # Coalesce movement while a worker is busy: only the newest frame
-            # needs to be built after the current graph is installed or its
-            # stale result discarded.
+            # needs to be built after the current graph's stale result is
+            # discarded.
             self._pending_convolution = listener_frame
             return
+        self._pending_convolution = None
         jobs = self._convolution_jobs(listener_frame)
         if not jobs:
             return
-        generation = self._convolution_generation
         self._convolution_future = self._convolution_executor.submit(
             _convolution_worker, jobs
         )
@@ -1179,8 +1228,14 @@ class RealtimePreview:
             prepared = future.result()
         except Exception as exc:
             print(f"Blend Acoustics real-time worker failed: {exc}")
-            prepared = []
-        if self.active and generation == self._convolution_generation:
+            # Keep the current graph audible when the replacement cannot be
+            # prepared; an empty result would otherwise crossfade it out.
+            prepared = None
+        if (
+            self.active
+            and generation == self._convolution_generation
+            and prepared is not None
+        ):
             self._install_convolution(prepared)
         pending = self._pending_convolution
         self._pending_convolution = None
@@ -1198,7 +1253,10 @@ class RealtimePreview:
         )
         self._rebuild_reflections(listener_frame)
         self._rebuild_reverb(listener_frame[0])
-        self._refresh_convolution(listener_frame)
+        if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "WAVE":
+            self._queue_convolution(listener_frame)
+        else:
+            self._refresh_convolution(listener_frame)
 
     def _acoustic_signature(self):
         settings = self.scene.blend_acoustics
@@ -1207,6 +1265,8 @@ class RealtimePreview:
             getattr(settings, "cycles_device", "CPU"),
             getattr(settings, "realtime_cycles_resolution", 32),
             getattr(settings, "realtime_cycles_samples", 1),
+            getattr(settings, "wave_max_cells", 65536),
+            round(float(getattr(settings, "wave_max_seconds", 12.0)), 6),
             settings.diffuse_reverb,
             round(settings.duration, 6),
             getattr(settings, "realtime_gpu", True),
@@ -1372,7 +1432,10 @@ class RealtimePreview:
 
         self._rebuild_reflections(listener_frame)
         self._rebuild_reverb(listener_frame[0])
-        self._refresh_convolution(listener_frame)
+        if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "WAVE":
+            self._queue_convolution(listener_frame)
+        else:
+            self._refresh_convolution(listener_frame)
         self._source_signature_value = self._source_signature()
         self._signature = self._acoustic_signature()
         self._listener_signature_value = self._listener_signature()
@@ -1429,10 +1492,10 @@ class RealtimePreview:
                 handle.volume = 0.0
                 continue
             source_position = np.array(tuple(obj.matrix_world.translation), dtype=np.float64)
-            allowed = _reverb_is_enclosed(
+            factor = _enclosure_factor(
                 source_position, listener_position, self.surfaces, self.bounds
             )
-            handle.volume = 1.0 if allowed else 0.0
+            handle.volume = factor
 
     def _has_pending_fades(self):
         for record in self._convolution_records:
@@ -1491,7 +1554,13 @@ class RealtimePreview:
                 self._rebuild_reverb(listener_position)
 
         if physics_changed:
-            self._refresh_convolution(listener_frame)
+            if getattr(settings, "acoustic_backend", "IMAGE_SOURCE") == "WAVE":
+                # FDTD is expensive on large scenes.  Keep the current graph
+                # audible and coalesce the newest listener frame on the worker;
+                # stale generations are discarded when the result is polled.
+                self._queue_convolution(listener_frame)
+            else:
+                self._refresh_convolution(listener_frame)
         elif listener_changed or enclosure_changed:
             self._queue_convolution(listener_frame)
 
